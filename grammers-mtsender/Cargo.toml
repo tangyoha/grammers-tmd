@@ -31,6 +31,9 @@ hickory-resolver = { version = "0.26.3", optional = true }
 url = { version = "2.5.8", optional = true }
 
 [dev-dependencies]
+# hickory uses critical-section with the proxy feature. Standalone test
+# binaries need the std implementation even without an embedding application.
+critical-section = { version = "1", features = ["std"] }
 toml = "1.2.1"
 socks5-server = "0.10.1"
 tracing-subscriber.workspace = true

@@ -1,6 +1,7 @@
 **/target
 **/*.rs.bk
 Cargo.lock
+!/Cargo.lock
 *.session
 
 # examples/ file to test changes, might contain sensitive information
