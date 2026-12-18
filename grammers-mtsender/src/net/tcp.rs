@@ -10,6 +10,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 pub use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tracing::info;
+#[cfg(feature = "proxy")]
+mod tunnel;
 
 use super::ServerAddr;
 
@@ -50,6 +52,12 @@ impl NetStream {
     #[cfg(feature = "proxy")]
     pub(crate) fn proxy_failure_stage(error: &std::io::Error) -> &'static str {
         use tokio_socks::Error as Socks;
+        if let Some(reason) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<tunnel::Status>())
+        {
+            return reason.0;
+        }
         // Inspect the type before a ReadError clone can erase it. Do not
         // stringify a nested error as it can include the complete proxy URL.
         let Some(cause) = error.get_ref().and_then(|e| e.downcast_ref::<Socks>()) else {
@@ -89,7 +97,7 @@ impl NetStream {
         let proxy = url::Url::parse(proxy_url)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
         // The URL can contain a username and password. Never include it in errors.
-        if proxy.scheme() != "socks5" {
+        if !matches!(proxy.scheme(), "socks5" | "socks4" | "http") {
             return Err(io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "unsupported proxy scheme",
@@ -99,11 +107,15 @@ impl NetStream {
             .host()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy host"))?;
         let port = proxy
-            .port()
+            .port_or_known_default()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy port"))?;
-        let username = proxy.username();
-        let password = proxy.password().unwrap_or("");
-        if username.is_empty() && !password.is_empty() {
+        let username = tunnel::credential(proxy.username())?;
+        let password = tunnel::credential(proxy.password().unwrap_or(""))?;
+        if port == 0
+            || username.is_empty() && !password.is_empty()
+            || proxy.scheme() == "socks4" && (addr.is_ipv6() || !password.is_empty())
+            || proxy.scheme() == "http" && username.contains(':')
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "missing proxy username",
@@ -125,11 +137,26 @@ impl NetStream {
             Host::Ipv6(v6) => SocketAddr::new(IpAddr::from(v6), port),
         };
 
-        use tokio_socks::tcp::Socks5Stream;
+        use tokio_socks::tcp::{Socks4Stream, Socks5Stream};
+        if proxy.scheme() == "http" {
+            let socket = TcpStream::connect(socks_addr).await?;
+            return tunnel::connect(socket, addr, &username, &password)
+                .await
+                .map(Self::Tcp);
+        }
+        if proxy.scheme() == "socks4" {
+            let stream = if username.is_empty() {
+                Socks4Stream::connect(socks_addr, addr).await
+            } else {
+                Socks4Stream::connect_with_userid(socks_addr, addr, &username).await
+            }
+            .map_err(|e| io::Error::new(ErrorKind::ConnectionAborted, e))?;
+            return Ok(Self::Tcp(stream.into_inner()));
+        }
         if username.is_empty() {
             Socks5Stream::connect(socks_addr, addr).await
         } else {
-            Socks5Stream::connect_with_password(socks_addr, addr, username, password).await
+            Socks5Stream::connect_with_password(socks_addr, addr, &username, &password).await
         }
         .map(NetStream::ProxySocks5)
         .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))
@@ -154,8 +181,8 @@ async fn invalid_proxy_errors_never_include_credentials() {
         ("socks5://user:secret@127.0.0.1", NotFound),
         ("socks5:///user:secret", NotFound),
         ("socks5://user:secret@[", InvalidData),
-        ("http://user:secret@127.0.0.1:1080", ConnectionAborted),
-        ("http://user:secret@127.0.0.1", ConnectionAborted),
+        ("https://user:secret@127.0.0.1:1080", ConnectionAborted),
+        ("socks4://user:secret@127.0.0.1:1080", InvalidData),
         ("socks5://:secret@127.0.0.1:0", InvalidData),
     ] {
         let Err(err) = NetStream::connect_proxy_stream(&addr, url).await else {

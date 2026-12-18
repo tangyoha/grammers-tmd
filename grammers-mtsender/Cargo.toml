@@ -14,7 +14,7 @@ categories = ["api-bindings", "network-programming"]
 edition = "2024"
 
 [features]
-proxy = ["tokio-socks", "hickory-resolver", "url"]
+proxy = ["tokio-socks", "hickory-resolver", "url", "base64", "percent-encoding"]
 
 [dependencies]
 bytes = "1.12.1"
@@ -26,6 +26,8 @@ os_info = { version = "3.15.0", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "sync", "time", "net", "macros", "rt"] }
 tracing.workspace = true
 
+base64 = { version = "0.22", optional = true }
+percent-encoding = { version = "2", optional = true }
 tokio-socks = { version = "0.5.3", optional = true }
 hickory-resolver = { version = "0.26.3", optional = true }
 url = { version = "2.5.8", optional = true }

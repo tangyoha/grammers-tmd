@@ -102,7 +102,7 @@ fn check_p_prime_and_subgroup(p: &[u8], g: &i32) -> bool {
     let p = &BigUint::from_bytes_be(p);
 
     // `safe_prime::check` returns an error when operating-system randomness is unavailable.
-    if !safe_prime::check(p).unwrap() {
+    if !safe_prime::check(p).unwrap_or(false) {
         return false;
     }
 
@@ -124,7 +124,7 @@ fn check_p_prime_and_subgroup(p: &[u8], g: &i32) -> bool {
                 || mod_value == BigUint::from(5u8)
                 || mod_value == BigUint::from(6u8)
         }
-        _ => panic!("Unexpected g parameter"),
+        _ => false,
     }
 }
 

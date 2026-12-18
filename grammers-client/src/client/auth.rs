@@ -15,7 +15,6 @@ use grammers_tl_types as tl;
 
 use super::Client;
 use crate::peer::User;
-use crate::utils;
 
 /// The error type which is returned when signing in fails.
 #[derive(Debug)]
@@ -110,6 +109,18 @@ impl Client {
         }
     }
 
+    /// Move a fresh, unauthorised login to the DC selected by Telegram.
+    /// Keep subsequent challenge and identity RPCs on the same home DC.
+    pub async fn switch_login_dc(&self, dc: i32) -> Result<(), InvocationError> {
+        let old = self.0.session.home_dc_id()?;
+        if dc <= 0 || dc == old || self.0.session.dc_option(dc)?.is_none() {
+            return Err(InvocationError::InvalidDc);
+        }
+        self.0.handle.disconnect_from_dc(old);
+        self.0.session.set_home_dc_id(dc).await?;
+        Ok(())
+    }
+
     async fn complete_login(
         &self,
         auth: tl::types::auth::Authorization,
@@ -119,7 +130,11 @@ impl Client {
         let update_state = self.invoke(&tl::functions::updates::GetState {}).await.ok();
 
         let user = User::from_raw(self, auth.user);
-        let auth = user.to_ref().await?.unwrap().auth;
+        let auth = user
+            .to_ref()
+            .await?
+            .ok_or(InvocationError::Dropped("missing login identity"))?
+            .auth;
 
         self.0
             .session
@@ -194,7 +209,8 @@ impl Client {
             Ok(x) => x,
             Err(InvocationError::Rpc(err)) if err.code == 303 => {
                 let old_dc_id = self.0.session.home_dc_id()?;
-                let new_dc_id = err.value.unwrap() as i32;
+                let new_dc_id = i32::try_from(err.value.ok_or(InvocationError::InvalidDc)?)
+                    .map_err(|_| InvocationError::InvalidDc)?;
                 // Disconnect from current DC to cull the now-unused connection.
                 // This also gives a chance for the new home DC to export its authorization
                 // if there's a need to connect back to the old DC after having logged in.
@@ -208,7 +224,7 @@ impl Client {
         match result {
             tl::enums::auth::Authorization::Authorization(x) => self.complete_login(x).await,
             tl::enums::auth::Authorization::SignUpRequired(_) => {
-                panic!("API returned SignUpRequired even though we're logging in as a bot");
+                Err(InvocationError::Dropped("unexpected bot signup"))
             }
         }
     }
@@ -267,12 +283,13 @@ impl Client {
         let sent_code: tl::types::auth::SentCode = match self.invoke(&request).await {
             Ok(x) => match x {
                 SC::Code(code) => code,
-                SC::Success(_) => panic!("should not have logged in yet"),
-                SC::PaymentRequired(_) => unimplemented!(),
+                SC::Success(_) => return Err(InvocationError::Dropped("already signed in")),
+                SC::PaymentRequired(_) => return Err(InvocationError::Dropped("payment required")),
             },
             Err(InvocationError::Rpc(err)) if err.code == 303 => {
                 let old_dc_id = self.0.session.home_dc_id()?;
-                let new_dc_id = err.value.unwrap() as i32;
+                let new_dc_id = i32::try_from(err.value.ok_or(InvocationError::InvalidDc)?)
+                    .map_err(|_| InvocationError::InvalidDc)?;
                 // Disconnect from current DC to cull the now-unused connection.
                 // This also gives a chance for the new home DC to export its authorization
                 // if there's a need to connect back to the old DC after having logged in.
@@ -280,8 +297,10 @@ impl Client {
                 self.0.session.set_home_dc_id(new_dc_id).await?;
                 match self.invoke(&request).await? {
                     SC::Code(code) => code,
-                    SC::Success(_) => panic!("should not have logged in yet"),
-                    SC::PaymentRequired(_) => unimplemented!(),
+                    SC::Success(_) => return Err(InvocationError::Dropped("already signed in")),
+                    SC::PaymentRequired(_) => {
+                        return Err(InvocationError::Dropped("payment required"));
+                    }
                 }
             }
             Err(e) => return Err(e),
@@ -418,34 +437,33 @@ impl Client {
         password_token: PasswordToken,
         password: impl AsRef<[u8]>,
     ) -> Result<User, SignInError> {
-        let mut password_info = password_token.password;
-        let current_algo = password_info.current_algo.clone().unwrap();
-        let mut params = utils::extract_password_parameters(&current_algo);
-
-        // Telegram sent us incorrect parameters, trying to get them again
-        if !check_p_and_g(params.2, params.3) {
-            password_info = self
-                .get_password_information()
-                .await
-                .map_err(SignInError::Other)?
-                .password;
-            params =
-                utils::extract_password_parameters(password_info.current_algo.as_ref().unwrap());
-            if !check_p_and_g(params.2, params.3) {
-                panic!("Failed to get correct password information from Telegram")
-            }
+        let password_info = password_token.password;
+        let invalid = || SignInError::Other(InvocationError::Dropped("invalid SRP challenge"));
+        let Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+            algo,
+        )) = &password_info.current_algo
+        else {
+            return Err(invalid());
+        };
+        let srp_id = password_info.srp_id.ok_or_else(invalid)?;
+        let g_b = password_info.srp_b.clone().ok_or_else(invalid)?;
+        if !(2..=7).contains(&algo.g)
+            || g_b.is_empty()
+            || g_b.len() > 256
+            || g_b.iter().all(|b| *b == 0)
+            || (g_b.len() == 256 && g_b >= algo.p)
+            || !check_p_and_g(&algo.p, &algo.g)
+        {
+            return Err(invalid());
         }
-
-        let (salt1, salt2, p, g) = params;
-
-        let g_b = password_info.srp_b.clone().unwrap();
-        let a = password_info.secure_random.clone();
-
-        let (m1, g_a) = calculate_2fa(salt1, salt2, p, g, g_b, a, password);
+        // The ephemeral private value is generated locally for each proof.
+        let mut a = vec![0; 256];
+        getrandom::fill(&mut a).map_err(|_| invalid())?;
+        let (m1, g_a) = calculate_2fa(&algo.salt1, &algo.salt2, &algo.p, &algo.g, g_b, a, password);
 
         let check_password = tl::functions::auth::CheckPassword {
             password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
-                srp_id: password_info.srp_id.unwrap(),
+                srp_id,
                 a: g_a.to_vec(),
                 m1: m1.to_vec(),
             }),
@@ -455,12 +473,14 @@ impl Client {
             Ok(tl::enums::auth::Authorization::Authorization(x)) => {
                 self.complete_login(x).await.map_err(SignInError::Other)
             }
-            Ok(tl::enums::auth::Authorization::SignUpRequired(_x)) => panic!("Unexpected result"),
-            Err(err) if err.is("PASSWORD_HASH_INVALID") => {
-                Err(SignInError::InvalidPassword(PasswordToken {
-                    password: password_info,
-                }))
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                Err(SignInError::SignUpRequired)
             }
+            Err(err) if err.is("PASSWORD_HASH_INVALID") => Err(SignInError::InvalidPassword(
+                self.get_password_information()
+                    .await
+                    .map_err(SignInError::Other)?,
+            )),
             Err(error) => Err(SignInError::Other(error)),
         }
     }
