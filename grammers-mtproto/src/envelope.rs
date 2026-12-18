@@ -45,14 +45,23 @@ pub fn seconds() -> i64 {
 }
 
 impl Session {
-    pub fn new(salt: i64, offset: i32) -> Self {
-        Self {
-            id: getrandom::u64().expect("system entropy") as i64,
+    fn fresh_id() -> Result<i64, Fault> {
+        for _ in 0..4 {
+            let id = getrandom::u64().map_err(|_| Fault::Session)? as i64;
+            if id != 0 {
+                return Ok(id);
+            }
+        }
+        Err(Fault::Session)
+    }
+    pub fn new(salt: i64, offset: i32) -> Result<Self, Fault> {
+        Ok(Self {
+            id: Self::fresh_id()?,
             salt,
             offset,
             last: 0,
             sequence: 0,
-        }
+        })
     }
     pub fn id(&self) -> i64 {
         self.id
@@ -60,9 +69,10 @@ impl Session {
     pub fn offset(&self) -> i32 {
         self.offset
     }
-    pub fn reset(&mut self) {
-        self.id = getrandom::u64().expect("system entropy") as i64;
+    pub fn reset(&mut self) -> Result<(), Fault> {
+        self.id = Self::fresh_id()?;
         self.sequence = 0;
+        Ok(())
     }
     /// The caller must establish correlation with a live request first.
     pub fn correct(&mut self, server_id: i64, force: bool) -> Result<(), Fault> {
@@ -166,7 +176,7 @@ mod tests {
     use super::*;
     #[test]
     fn backwards_correction_moves_clock_but_reset_only_changes_session() {
-        let mut s = Session::new(7, 100);
+        let mut s = Session::new(7, 100).unwrap();
         let a = s.allocate(true);
         let b = s.allocate(false);
         assert!(b.id > a.id && b.seq == 2 && a.seq == 1);
@@ -176,13 +186,13 @@ mod tests {
         assert!(!s.accepts_time(a.id));
         assert!(s.accepts_time(c.id | 1));
         let previous = s.id();
-        s.reset();
+        s.reset().unwrap();
         assert_ne!(s.id(), previous);
         assert_eq!(s.allocate(true).seq, 1);
     }
     #[test]
     fn accepts_only_correlated_complete_envelopes() {
-        let s = Session::new(7, 0);
+        let s = Session::new(7, 0).unwrap();
         let mut bytes = [0; 48];
         bytes[8..16].copy_from_slice(&s.id().to_le_bytes());
         bytes[16] = 1;

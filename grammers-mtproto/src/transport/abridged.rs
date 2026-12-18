@@ -98,7 +98,10 @@ impl Transport for Abridged {
 
         if len < 12 {
             let data = i32::from_le_bytes(buffer[1..5].try_into().unwrap());
-            if data != 0 {
+            if data > 0 {
+                return Err(Error::BadLen { got: data });
+            }
+            if data < 0 {
                 return Err(Error::BadStatus {
                     status: data.unsigned_abs(),
                 });
@@ -232,6 +235,8 @@ mod tests {
                 let parsed = result.unwrap();
                 assert!(parsed.data_range.is_empty());
                 assert_eq!(parsed.next_offset, 9);
+            } else if code > 0 {
+                assert!(matches!(result, Err(Error::BadLen { .. })));
             } else {
                 assert_eq!(
                     result,
