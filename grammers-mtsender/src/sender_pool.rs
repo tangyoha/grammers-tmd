@@ -505,10 +505,6 @@ impl SenderPoolRunner {
         };
         admit()?;
 
-        #[cfg(feature = "proxy")]
-        let proxied = self.connection_params.proxy_url.is_some();
-        #[cfg(not(feature = "proxy"))]
-        let proxied = false;
         let address = if self.connection_params.use_ipv6 {
             dc_option.ipv6.into()
         } else {
@@ -542,36 +538,23 @@ impl SenderPoolRunner {
             },
         };
 
-        let mut sender = if let Some(auth_key) = dc_option.auth_key {
-            let mut mtp = mtp::Encrypted::build().finish(auth_key);
-            if let Some(store) = &self.salt_store {
-                mtp = mtp.with_salt_store(store.clone());
-            }
-            stage(if proxied {
-                "proxy_connect"
-            } else {
-                "tcp_connect"
-            });
-            Sender::connect(transport(), mtp, addr())
-                .await
-                .inspect_err(|error| {
-                    #[cfg(feature = "proxy")]
-                    if proxied {
-                        stage(crate::net::NetStream::proxy_failure_stage(error));
-                    }
-                    #[cfg(not(feature = "proxy"))]
-                    let _ = error;
-                })
-                .map_err(InvocationError::Io)?
-        } else {
-            stage("key_exchange");
+        let fresh = || {
             connect_fresh(
                 transport(),
                 addr(),
                 self.request_gate.clone(),
                 self.salt_store.clone(),
+                &stage,
             )
-            .await?
+        };
+        let mut sender = if let Some(auth_key) = dc_option.auth_key {
+            let mut mtp = mtp::Encrypted::build().finish(auth_key);
+            if let Some(store) = &self.salt_store {
+                mtp = mtp.with_salt_store(store.clone());
+            }
+            Sender::connect_observed(transport(), mtp, addr(), &stage).await?
+        } else {
+            fresh().await?
         };
 
         if let Some(gate) = &self.request_gate {
@@ -580,16 +563,17 @@ impl SenderPoolRunner {
         stage("get_config");
         let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
             Ok(config) => config,
-            Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })) => {
+            // A status read from the socket arrives wrapped by the decoder.
+            // Only a previously saved key can be replaced here, and only
+            // during setup, before dispatching the caller's RPC.
+            Err(
+                InvocationError::Transport(transport::Error::BadStatus { status: 404 })
+                | InvocationError::Deserialize(mtp::DeserializeError::Transport(
+                    transport::Error::BadStatus { status: 404 },
+                )),
+            ) if dc_option.auth_key.is_some() => {
                 admit()?;
-                stage("key_exchange");
-                sender = connect_fresh(
-                    transport(),
-                    addr(),
-                    self.request_gate.clone(),
-                    self.salt_store.clone(),
-                )
-                .await?;
+                sender = fresh().await?;
                 stage("get_config");
                 sender.invoke(&init_connection).await?
             }
@@ -794,6 +778,59 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    async fn setup_respects_a_closed_gate_before_dial_and_after_a_saved_key_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        struct Stop(AtomicBool);
+        impl crate::RequestGate for Stop {
+            fn blocked_until(&self) -> Option<tokio::time::Instant> {
+                self.0
+                    .load(Ordering::Relaxed)
+                    .then(|| tokio::time::Instant::now() + LIMIT)
+            }
+            fn observe(&self, _: &InvocationError) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        for already_blocked in [true, false] {
+            let (mut pool, dc, server) = local_pool().await;
+            pool.runner
+                .set_request_gate(Arc::new(Stop(AtomicBool::new(already_blocked))));
+            let session = pool.runner.session.clone();
+            let setup = pool.runner.watch_first_setup();
+            let reply = submit(&pool.handle, dc);
+            pool.handle.quit();
+            let respond = async {
+                if !already_blocked {
+                    let mut peer = accept_setup(&server).await;
+                    peer.write_all(&(-404_i32).to_le_bytes()).await.unwrap();
+                }
+            };
+            timeout(LIMIT, async { tokio::join!(pool.runner.run(), respond) })
+                .await
+                .unwrap();
+            assert!(matches!(
+                reply.await.unwrap(),
+                Err(InvocationError::Dropped("connection paused"))
+            ));
+            assert_eq!(
+                *setup.borrow(),
+                if already_blocked {
+                    "pending"
+                } else {
+                    "get_config"
+                }
+            );
+            assert_eq!(
+                session.dc_option(dc).unwrap().unwrap().auth_key,
+                Some([7; 256])
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn expired_request_in_backlog_never_starts_a_connection() {
         let (mut pool, dc, _server) = local_pool().await;
         let setup = pool.runner.watch_first_setup();
@@ -803,6 +840,66 @@ mod cancellation_tests {
             .await
             .expect("discard the abandoned request before dialing");
         assert_eq!(*setup.borrow(), "pending");
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn first_setup_classifies_invalid_proxy_with_or_without_a_key() {
+        for key in [None, Some([7; 256])] {
+            let (mut pool, dc, _server) = local_pool().await;
+            let mut option = pool.runner.session.dc_option(dc).unwrap().unwrap();
+            option.auth_key = key;
+            pool.runner.session.set_dc_option(&option).await.unwrap();
+            pool.runner.connection_params.proxy_url = Some("socks5://user:secret@127.0.0.1".into());
+            let setup = pool.runner.watch_first_setup();
+            let reply = submit(&pool.handle, dc);
+            pool.handle.quit();
+            timeout(LIMIT, pool.runner.run()).await.unwrap();
+            assert!(matches!(reply.await.unwrap(), Err(InvocationError::Io(_))));
+            assert_eq!(*setup.borrow(), "proxy_setup");
+        }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn proxy_auth_denial_during_404_reconnect_is_not_a_key_exchange_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut pool, dc, server) = local_pool().await;
+        let addr = server.local_addr().unwrap();
+        pool.runner.connection_params.proxy_url = Some(format!("socks5://{addr}"));
+        let setup = pool.runner.watch_first_setup();
+        let reply = submit(&pool.handle, dc);
+        pool.handle.quit();
+        let proxy = async {
+            let (mut first, _) = server.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            first.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            first.write_all(&[5, 0]).await.unwrap();
+            let mut connect = [0; 10];
+            first.read_exact(&mut connect).await.unwrap();
+            assert_eq!(&connect[..4], &[5, 1, 0, 1]);
+            first
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
+                .await
+                .unwrap();
+            let len = first.read_u32_le().await.unwrap() as usize;
+            assert!((64..4096).contains(&len));
+            first.read_exact(&mut vec![0; len - 4]).await.unwrap();
+            first.write_all(&(-404_i32).to_le_bytes()).await.unwrap();
+
+            let (mut retry, _) = server.accept().await.unwrap();
+            retry.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            assert_eq!(*setup.borrow(), "proxy_connect");
+            retry.write_all(&[5, 255]).await.unwrap();
+        };
+        timeout(LIMIT, async { tokio::join!(pool.runner.run(), proxy) })
+            .await
+            .unwrap();
+        assert!(matches!(reply.await.unwrap(), Err(InvocationError::Io(_))));
+        assert_eq!(*setup.borrow(), "proxy_auth");
     }
 
     #[cfg(feature = "proxy")]

@@ -88,7 +88,6 @@ impl NetStream {
 
         let proxy = url::Url::parse(proxy_url)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-        let scheme = proxy.scheme();
         // The URL can contain a username and password. Never include it in errors.
         let host = proxy
             .host()
@@ -98,9 +97,24 @@ impl NetStream {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy port"))?;
         let username = proxy.username();
         let password = proxy.password().unwrap_or("");
+        if proxy.scheme() != "socks5" {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "unsupported proxy scheme",
+            ));
+        }
+        if username.is_empty() && !password.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "missing proxy username",
+            ));
+        }
         let socks_addr = match host {
             Host::Domain(domain) => {
-                let resolver = Resolver::builder_tokio().unwrap().build().unwrap();
+                let resolver = Resolver::builder_tokio()
+                    .map_err(io::Error::other)?
+                    .build()
+                    .map_err(io::Error::other)?;
                 let response = resolver.lookup_ip(domain).await.map_err(io::Error::other)?;
                 let socks_ip_addr = response.iter().next().ok_or(io::Error::new(
                     ErrorKind::NotFound,
@@ -112,29 +126,14 @@ impl NetStream {
             Host::Ipv6(v6) => SocketAddr::new(IpAddr::from(v6), port),
         };
 
-        match scheme {
-            "socks5" => {
-                if username.is_empty() {
-                    Ok(NetStream::ProxySocks5(
-                        tokio_socks::tcp::Socks5Stream::connect(socks_addr, addr)
-                            .await
-                            .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?,
-                    ))
-                } else {
-                    Ok(NetStream::ProxySocks5(
-                        tokio_socks::tcp::Socks5Stream::connect_with_password(
-                            socks_addr, addr, username, password,
-                        )
-                        .await
-                        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?,
-                    ))
-                }
-            }
-            scheme => Err(io::Error::new(
-                ErrorKind::ConnectionAborted,
-                format!("proxy scheme not supported: {}", scheme),
-            )),
+        use tokio_socks::tcp::Socks5Stream;
+        if username.is_empty() {
+            Socks5Stream::connect(socks_addr, addr).await
+        } else {
+            Socks5Stream::connect_with_password(socks_addr, addr, username, password).await
         }
+        .map(NetStream::ProxySocks5)
+        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))
     }
 
     pub(crate) async fn disconnect(&mut self) -> std::io::Result<()> {
@@ -149,13 +148,39 @@ impl NetStream {
 #[cfg(all(test, feature = "proxy"))]
 #[tokio::test]
 async fn invalid_proxy_errors_never_include_credentials() {
+    use std::io::ErrorKind::{ConnectionAborted, InvalidData, NotFound};
+
     let addr = "127.0.0.1:443".parse().unwrap();
-    for url in ["socks5://user:secret@127.0.0.1", "socks5:///user:secret"] {
+    for (url, kind) in [
+        ("socks5://user:secret@127.0.0.1", NotFound),
+        ("socks5:///user:secret", NotFound),
+        ("socks5://user:secret@[", InvalidData),
+        ("http://user:secret@127.0.0.1:1080", ConnectionAborted),
+        ("socks5://:secret@127.0.0.1:0", InvalidData),
+    ] {
         let Err(err) = NetStream::connect_proxy_stream(&addr, url).await else {
             panic!("unexpected connection");
         };
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.kind(), kind);
         assert!(!format!("{err:?}").contains("secret"));
         assert_eq!(NetStream::proxy_failure_stage(&err), "proxy_setup");
+    }
+}
+
+#[cfg(all(test, feature = "proxy"))]
+#[test]
+fn socks_errors_are_classified_before_they_are_cloned() {
+    use tokio_socks::Error as Socks;
+    for (cause, stage) in [
+        (Socks::AuthorizationRequired, "proxy_auth"),
+        (Socks::Io(std::io::ErrorKind::TimedOut.into()), "proxy_io"),
+        (Socks::ConnectionRefused, "proxy_target"),
+        (Socks::ConnectionNotAllowedByRuleset, "proxy_denied"),
+        (Socks::ProxyServerUnreachable, "proxy_unreachable"),
+    ] {
+        assert_eq!(
+            NetStream::proxy_failure_stage(&std::io::Error::other(cause)),
+            stage
+        );
     }
 }

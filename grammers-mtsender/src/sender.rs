@@ -167,7 +167,28 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     /// Note that this does not attempt to invoke [`tl::functions::InitConnection`].
     /// It will simply open a new socket connection to the provided address.
     pub async fn connect(transport: T, mtp: M, addr: ServerAddr) -> Result<Self, io::Error> {
-        let stream = NetStream::connect(&addr).await?;
+        Self::connect_observed(transport, mtp, addr, &|_| {}).await
+    }
+
+    pub(crate) async fn connect_observed(
+        transport: T,
+        mtp: M,
+        addr: ServerAddr,
+        stage: &impl Fn(&'static str),
+    ) -> Result<Self, io::Error> {
+        let stream = match &addr {
+            ServerAddr::Tcp { .. } => {
+                stage("tcp_connect");
+                NetStream::connect(&addr).await?
+            }
+            #[cfg(feature = "proxy")]
+            ServerAddr::Proxied { .. } => {
+                stage("proxy_connect");
+                NetStream::connect(&addr)
+                    .await
+                    .inspect_err(|err| stage(NetStream::proxy_failure_stage(err)))?
+            }
+        };
         Ok(Self {
             stream,
             addr,
@@ -822,7 +843,7 @@ pub async fn connect<T: Transport>(
     transport: T,
     addr: ServerAddr,
 ) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    connect_fresh(transport, addr, None, None).await
+    connect_fresh(transport, addr, None, None, &|_| {}).await
 }
 
 pub(crate) async fn connect_fresh<T: Transport>(
@@ -830,8 +851,10 @@ pub(crate) async fn connect_fresh<T: Transport>(
     addr: ServerAddr,
     gate: Option<Arc<dyn RequestGate>>,
     salts: Option<Arc<dyn mtp::SaltStore>>,
+    stage: &impl Fn(&'static str),
 ) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    let mut sender = Sender::connect(transport, mtp::Plain::new(), addr).await?;
+    let mut sender = Sender::connect_observed(transport, mtp::Plain::new(), addr, stage).await?;
+    stage("key_exchange");
     // Transport errors during DH must reach the same gate as encrypted RPCs.
     if let Some(gate) = gate {
         sender.set_request_gate(gate);
@@ -978,7 +1001,7 @@ mod gate_tests {
                 }
             }
         };
-        let fresh = connect_fresh(Full::new(), addr, Some(events.clone()), None);
+        let fresh = connect_fresh(Full::new(), addr, Some(events.clone()), None, &|_| {});
         let (result, _) = timeout(Duration::from_secs(2), async {
             tokio::join!(fresh, rejecting)
         })
