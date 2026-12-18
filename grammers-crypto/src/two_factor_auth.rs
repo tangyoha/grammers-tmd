@@ -129,7 +129,7 @@ fn check_p_prime_and_subgroup(p: &[u8], g: &i32) -> bool {
 }
 
 fn check_p_len(p: &[u8]) -> bool {
-    p.len() == 256
+    p.len() == 256 && (p[0] & 0x80) != 0
 }
 
 // SH(data, salt) := H(salt | data | salt)
@@ -171,6 +171,17 @@ fn pad_to_256(data: &[u8]) -> [u8; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_left_padded_short_parameters() {
+        let mut short = [0u8; 256];
+        short[255] = 23;
+        assert!(!check_p_and_g(&short, &2));
+        short[0] = 0x7f;
+        assert!(!check_p_len(&short));
+        short[0] = 0x80;
+        assert!(check_p_len(&short));
+    }
 
     #[test]
     fn check_calculations_1() {

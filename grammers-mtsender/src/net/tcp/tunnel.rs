@@ -22,7 +22,7 @@ impl fmt::Display for Status {
     }
 }
 impl std::error::Error for Status {}
-fn fail(reason: &'static str) -> io::Error {
+pub(super) fn fail(reason: &'static str) -> io::Error {
     io::Error::other(Status(reason))
 }
 
@@ -39,13 +39,16 @@ pub(super) async fn connect(
     }
     request.push_str("\r\n");
     tokio::time::timeout(Duration::from_secs(15), async {
-        socket.write_all(request.as_bytes()).await?;
+        socket
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| fail("proxy_io"))?;
         // Peek before consuming so tunnel bytes arriving with the last header
         // remain available to the MTProto transport without a second buffer.
         let mut head = Vec::with_capacity(512);
         let mut part = [0u8; 1024];
         while head.len() < 16 * 1024 {
-            let n = socket.peek(&mut part).await?;
+            let n = socket.peek(&mut part).await.map_err(|_| fail("proxy_io"))?;
             if n == 0 {
                 return Err(fail("proxy_io"));
             }
@@ -57,9 +60,19 @@ pub(super) async fn connect(
                     break;
                 }
             }
-            socket.read_exact(&mut part[..count]).await?;
+            socket
+                .read_exact(&mut part[..count])
+                .await
+                .map_err(|_| fail("proxy_io"))?;
             if head.ends_with(b"\r\n\r\n") {
-                let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
+                let end = head
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .ok_or_else(|| fail("proxy_protocol"))?;
+                let line = &head[..end];
+                if line.contains(&b'\r') || line.contains(&b'\n') {
+                    return Err(fail("proxy_protocol"));
+                }
                 let mut fields = line.split(|b| *b == b' ');
                 if !matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1")) {
                     return Err(fail("proxy_protocol"));
@@ -68,7 +81,7 @@ pub(super) async fn connect(
                     Some(b"200") => Ok(socket),
                     Some(b"407") => Err(fail("proxy_auth")),
                     Some(b"403") => Err(fail("proxy_denied")),
-                    Some([b'4' | b'5', _, _]) => Err(fail("proxy_target")),
+                    Some([b'4' | b'5', b'0'..=b'9', b'0'..=b'9']) => Err(fail("proxy_target")),
                     _ => Err(fail("proxy_protocol")),
                 };
             }

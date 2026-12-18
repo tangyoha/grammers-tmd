@@ -86,6 +86,16 @@ impl NetStream {
         addr: &std::net::SocketAddr,
         proxy_url: &str,
     ) -> Result<NetStream, std::io::Error> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(18),
+            Self::negotiate(addr, proxy_url),
+        )
+        .await
+        .map_err(|_| tunnel::fail("proxy_io"))?
+    }
+
+    #[cfg(feature = "proxy")]
+    async fn negotiate(addr: &std::net::SocketAddr, proxy_url: &str) -> std::io::Result<Self> {
         use std::{
             io::{self, ErrorKind},
             net::{IpAddr, SocketAddr},
@@ -94,6 +104,9 @@ impl NetStream {
         use hickory_resolver::Resolver;
         use url::Host;
 
+        if proxy_url.chars().any(char::is_control) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let proxy = url::Url::parse(proxy_url)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
         // The URL can contain a username and password. Never include it in errors.
@@ -106,6 +119,16 @@ impl NetStream {
         let host = proxy
             .host()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy host"))?;
+        // Url normalizes an explicit :80 away for HTTP. Check the original
+        // authority first, so an omitted port cannot select a different route.
+        if !proxy_url
+            .rsplit('@')
+            .next()
+            .and_then(|s| s.rsplit_once(':'))
+            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        {
+            return Err(io::Error::new(ErrorKind::NotFound, "missing proxy port"));
+        }
         let port = proxy
             .port_or_known_default()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy port"))?;
@@ -114,49 +137,61 @@ impl NetStream {
         if port == 0
             || username.is_empty() && !password.is_empty()
             || proxy.scheme() == "socks4" && (addr.is_ipv6() || !password.is_empty())
+            || proxy.scheme() == "socks5" && username.is_empty() != password.is_empty()
             || proxy.scheme() == "http" && username.contains(':')
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "missing proxy username",
+                "invalid proxy credentials or route",
             ));
         }
-        let socks_addr = match host {
+        let endpoints = match host {
             Host::Domain(domain) => {
                 let resolver = Resolver::builder_tokio()
                     .map_err(io::Error::other)?
                     .build()
                     .map_err(io::Error::other)?;
                 let response = resolver.lookup_ip(domain).await.map_err(io::Error::other)?;
-                let socks_ip_addr = response.iter().next().ok_or_else(|| {
-                    io::Error::new(ErrorKind::NotFound, "proxy host has no IP address")
-                })?;
-                SocketAddr::new(socks_ip_addr, port)
+                response
+                    .iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect::<Vec<_>>()
             }
-            Host::Ipv4(v4) => SocketAddr::new(IpAddr::from(v4), port),
-            Host::Ipv6(v6) => SocketAddr::new(IpAddr::from(v6), port),
+            Host::Ipv4(v4) => vec![SocketAddr::new(IpAddr::from(v4), port)],
+            Host::Ipv6(v6) => vec![SocketAddr::new(IpAddr::from(v6), port)],
         };
-
+        let mut socket = None;
+        for endpoint in endpoints {
+            if let Ok(Ok(s)) = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                TcpStream::connect(endpoint),
+            )
+            .await
+            {
+                socket = Some(s);
+                break;
+            }
+        }
+        let socket = socket.ok_or_else(|| tunnel::fail("proxy_unreachable"))?;
         use tokio_socks::tcp::{Socks4Stream, Socks5Stream};
         if proxy.scheme() == "http" {
-            let socket = TcpStream::connect(socks_addr).await?;
             return tunnel::connect(socket, addr, &username, &password)
                 .await
                 .map(Self::Tcp);
         }
         if proxy.scheme() == "socks4" {
             let stream = if username.is_empty() {
-                Socks4Stream::connect(socks_addr, addr).await
+                Socks4Stream::connect_with_socket(socket, addr).await
             } else {
-                Socks4Stream::connect_with_userid(socks_addr, addr, &username).await
+                Socks4Stream::connect_with_userid_and_socket(socket, addr, &username).await
             }
             .map_err(|e| io::Error::new(ErrorKind::ConnectionAborted, e))?;
             return Ok(Self::Tcp(stream.into_inner()));
         }
         if username.is_empty() {
-            Socks5Stream::connect(socks_addr, addr).await
+            Socks5Stream::connect_with_socket(socket, addr).await
         } else {
-            Socks5Stream::connect_with_password(socks_addr, addr, &username, &password).await
+            Socks5Stream::connect_with_password_and_socket(socket, addr, &username, &password).await
         }
         .map(NetStream::ProxySocks5)
         .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))

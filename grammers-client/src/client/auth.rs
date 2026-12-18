@@ -116,8 +116,8 @@ impl Client {
         if dc <= 0 || dc == old || self.0.session.dc_option(dc)?.is_none() {
             return Err(InvocationError::InvalidDc);
         }
-        self.0.handle.disconnect_from_dc(old);
         self.0.session.set_home_dc_id(dc).await?;
+        self.0.handle.disconnect_from_dc(old);
         Ok(())
     }
 
@@ -447,13 +447,12 @@ impl Client {
         };
         let srp_id = password_info.srp_id.ok_or_else(invalid)?;
         let g_b = password_info.srp_b.clone().ok_or_else(invalid)?;
-        if !(2..=7).contains(&algo.g)
-            || g_b.is_empty()
-            || g_b.len() > 256
-            || g_b.iter().all(|b| *b == 0)
-            || (g_b.len() == 256 && g_b >= algo.p)
-            || !check_p_and_g(&algo.p, &algo.g)
-        {
+        if !(2..=7).contains(&algo.g) || g_b.len() > 256 || !check_p_and_g(&algo.p, &algo.g) {
+            return Err(invalid());
+        }
+        let mut padded = [0u8; 256];
+        padded[256 - g_b.len()..].copy_from_slice(&g_b);
+        if padded.iter().all(|b| *b == 0) || padded.as_slice() >= algo.p.as_slice() {
             return Err(invalid());
         }
         // The ephemeral private value is generated locally for each proof.
