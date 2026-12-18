@@ -11,6 +11,8 @@ use tokio::net::TcpStream;
 pub use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tracing::info;
 #[cfg(feature = "proxy")]
+mod endpoint;
+#[cfg(feature = "proxy")]
 mod tunnel;
 
 use super::ServerAddr;
@@ -96,13 +98,7 @@ impl NetStream {
 
     #[cfg(feature = "proxy")]
     async fn negotiate(addr: &std::net::SocketAddr, proxy_url: &str) -> std::io::Result<Self> {
-        use std::{
-            io::{self, ErrorKind},
-            net::{IpAddr, SocketAddr},
-        };
-
-        use hickory_resolver::Resolver;
-        use url::Host;
+        use std::io::{self, ErrorKind};
 
         if proxy_url.chars().any(char::is_control) {
             return Err(ErrorKind::InvalidData.into());
@@ -127,11 +123,11 @@ impl NetStream {
             .unwrap_or_default();
         if authority.contains(['/', '?', '#', '\\'])
             || authority.matches('@').count() > 1
-            || !authority
+            || authority
                 .rsplit('@')
                 .next()
                 .and_then(|s| s.rsplit_once(':'))
-                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+                .is_none_or(|(_, p)| p.parse::<u16>().is_err())
         {
             return Err(io::Error::new(ErrorKind::NotFound, "missing proxy port"));
         }
@@ -151,34 +147,7 @@ impl NetStream {
                 "invalid proxy credentials or route",
             ));
         }
-        let endpoints = match host {
-            Host::Domain(domain) => {
-                let resolver = Resolver::builder_tokio()
-                    .map_err(io::Error::other)?
-                    .build()
-                    .map_err(io::Error::other)?;
-                let response = resolver.lookup_ip(domain).await.map_err(io::Error::other)?;
-                response
-                    .iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect::<Vec<_>>()
-            }
-            Host::Ipv4(v4) => vec![SocketAddr::new(IpAddr::from(v4), port)],
-            Host::Ipv6(v6) => vec![SocketAddr::new(IpAddr::from(v6), port)],
-        };
-        let mut socket = None;
-        for endpoint in endpoints {
-            if let Ok(Ok(s)) = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
-                TcpStream::connect(endpoint),
-            )
-            .await
-            {
-                socket = Some(s);
-                break;
-            }
-        }
-        let socket = socket.ok_or_else(|| tunnel::fail("proxy_unreachable"))?;
+        let socket = endpoint::connect(host, port).await?;
         use tokio_socks::tcp::{Socks4Stream, Socks5Stream};
         if proxy.scheme() == "http" {
             return tunnel::connect(socket, addr, &username, &password)

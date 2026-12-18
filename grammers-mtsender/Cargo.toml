@@ -33,6 +33,7 @@ hickory-resolver = { version = "0.26.3", optional = true }
 url = { version = "2.5.8", optional = true }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
 # hickory uses critical-section with the proxy feature. Standalone test
 # binaries need the std implementation even without an embedding application.
 critical-section = { version = "1", features = ["std"] }
