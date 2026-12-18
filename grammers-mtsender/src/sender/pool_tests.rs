@@ -83,6 +83,65 @@ async fn read_one_frame(peer: &mut TcpStream) {
 }
 
 #[tokio::test]
+async fn full_receive_buffer_fails_the_pending_call_without_reporting_eof() {
+    let (mut sender, _peer, _watch) = local_pair().await;
+    let (tx, rx) = oneshot::channel();
+    sender.enqueue_from_pool(vec![0; 4], tx);
+    let len = sender.state.io_buffers().0.len();
+    sender.state.handle_net_read(len).unwrap();
+    let step = timeout(LIMIT, sender.step()).await.unwrap();
+    assert!(matches!(step, Err(ReadError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(
+        matches!(rx.await.unwrap(), Err(InvocationError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(sender.requests.is_empty());
+}
+
+#[tokio::test]
+async fn a_partial_frame_finishes_across_a_pause_without_another_file_charge() {
+    struct Paused;
+    impl RequestGate for Paused {
+        fn observe(&self, _: &InvocationError) {}
+        fn blocked_until(&self) -> Option<Instant> {
+            Some(Instant::now() + SILENCE)
+        }
+        fn pace_file_frames(&self) -> bool {
+            true
+        }
+        fn file_deadline(&self, _: bool) -> Option<Instant> {
+            panic!("a partially sent frame has already been charged")
+        }
+    }
+
+    let (mut sender, mut peer, _watch) = local_pair().await;
+    let (tx, _rx) = oneshot::channel();
+    sender.enqueue_file_body(vec![0; 8], tx);
+    sender.try_fill_write();
+    let frame = sender.state.io_buffers().1.to_vec();
+    sender
+        .stream
+        .split()
+        .1
+        .write_all(&frame[..1])
+        .await
+        .unwrap();
+    sender.on_net_write(1);
+    assert!(sender.state.frame_started());
+    sender.set_request_gate(Arc::new(Paused));
+    timeout(LIMIT, async {
+        while sender.state.frame_started() {
+            sender.step().await.unwrap();
+        }
+        let mut actual = vec![0; frame.len()];
+        peer.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual, frame);
+    })
+    .await
+    .unwrap();
+    assert!(matches!(sender.requests[0].state, RequestState::Sent(_)));
+}
+
+#[tokio::test]
 async fn fresh_rpc_during_recheck_is_rejected_before_serialization() {
     let (mut sender, mut peer, _watch) = local_pair().await;
     let (tx, active) = oneshot::channel();

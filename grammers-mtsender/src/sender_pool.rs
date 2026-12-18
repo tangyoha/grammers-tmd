@@ -790,6 +790,28 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    async fn a_media_route_cannot_replace_the_home_dcs_saved_address_or_key() {
+        let (pool, dc, _server) = local_pool().await;
+        let original = pool.runner.session.dc_option(dc).unwrap().unwrap();
+        let media = tl::types::DcOption {
+            ipv6: false,
+            media_only: true,
+            tcpo_only: false,
+            cdn: false,
+            r#static: true,
+            this_port_only: false,
+            id: dc,
+            ip_address: "127.0.0.2".into(),
+            port: 443,
+            secret: None,
+        };
+        pool.runner.update_config(&[media.into()]).await.unwrap();
+        let saved = pool.runner.session.dc_option(dc).unwrap().unwrap();
+        assert_eq!(original.ipv4, saved.ipv4);
+        assert_eq!(original.auth_key, saved.auth_key);
+    }
+
+    #[tokio::test]
     async fn expired_gate_deadline_allows_a_fresh_setup() {
         struct Expired(tokio::time::Instant);
         impl crate::RequestGate for Expired {
