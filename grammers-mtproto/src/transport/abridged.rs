@@ -72,7 +72,9 @@ impl Transport for Abridged {
 
         let header_len;
         let len = buffer[0];
-        let len = if len < 127 {
+        let len = if len == 0 || len > 127 {
+            return Err(Error::BadLen { got: len.into() });
+        } else if len < 127 {
             header_len = 1;
             len as i32
         } else {
@@ -81,7 +83,11 @@ impl Transport for Abridged {
             }
 
             header_len = 4;
-            i32::from_le_bytes(buffer[0..4].try_into().unwrap()) >> 8
+            let words = (u32::from_le_bytes(buffer[0..4].try_into().unwrap()) >> 8) as i32;
+            if words < 127 || words > 4 * 1024 * 1024 {
+                return Err(Error::BadLen { got: words });
+            }
+            words
         };
 
         let len = len * 4;
@@ -89,11 +95,11 @@ impl Transport for Abridged {
             return Err(Error::MissingBytes);
         }
 
-        if header_len == 1 && len >= 4 {
+        if len < 12 {
             let data = i32::from_le_bytes(buffer[1..5].try_into().unwrap());
-            if data < 0 {
+            if data != 0 {
                 return Err(Error::BadStatus {
-                    status: (-data) as u32,
+                    status: data.unsigned_abs(),
                 });
             }
         }
@@ -209,6 +215,33 @@ mod tests {
         let n = 1; // init byte
         let offset = transport.unpack(&mut buffer[n..]).unwrap();
         assert_eq!(&buffer[n..][offset.data_range], &orig[..]);
+    }
+
+    #[test]
+    fn status_is_confined_to_short_control_frames() {
+        let mut t = Abridged::new();
+        let mut data = [0xff; 65];
+        data[0] = 16;
+        assert_eq!(t.unpack(&mut data).unwrap().data_range, 1..65);
+        for code in [0i32, -429, -444, i32::MIN, 42] {
+            let mut packet = [0; 9];
+            packet[0] = 2;
+            packet[1..5].copy_from_slice(&code.to_le_bytes());
+            let result = t.unpack(&mut packet);
+            if code == 0 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result,
+                    Err(Error::BadStatus {
+                        status: code.unsigned_abs()
+                    })
+                );
+            }
+        }
+        for mut bytes in [[0; 4], [127, 0, 0, 128], [127, 1, 0, 0], [128, 0, 0, 0]] {
+            assert!(matches!(t.unpack(&mut bytes), Err(Error::BadLen { .. })));
+        }
     }
 
     #[test]

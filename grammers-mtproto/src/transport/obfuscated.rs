@@ -43,7 +43,7 @@ const FORBIDDEN_FIRST_INTS: [[u8; 4]; 7] = [
 ];
 
 impl<T: Transport + Tagged> Obfuscated<T> {
-    fn generate_keys(inner: &mut T) -> ([u8; 64], ObfuscatedCipher) {
+    fn generate_keys(inner: &mut T, dc: Option<i16>) -> ([u8; 64], ObfuscatedCipher) {
         let mut init = [0; 64];
 
         while init[4..8] == [0; 4] // Full
@@ -54,6 +54,9 @@ impl<T: Transport + Tagged> Obfuscated<T> {
         }
 
         init[56..60].copy_from_slice(&inner.init_tag());
+        if let Some(id) = dc {
+            init[60..62].copy_from_slice(&id.to_le_bytes());
+        }
 
         let mut cipher = ObfuscatedCipher::new(&init);
 
@@ -64,14 +67,41 @@ impl<T: Transport + Tagged> Obfuscated<T> {
         (init, cipher)
     }
 
-    pub fn new(mut inner: T) -> Self {
-        let (init, cipher) = Self::generate_keys(&mut inner);
+    pub fn new(inner: T) -> Self {
+        Self::start(inner, None)
+    }
+
+    /// Use the signed MTProto DC number, including the media cluster marker.
+    pub fn for_dc(inner: T, dc: i16) -> Self {
+        Self::start(inner, Some(dc))
+    }
+
+    fn start(mut inner: T, dc: Option<i16>) -> Self {
+        let (init, cipher) = Self::generate_keys(&mut inner, dc);
 
         Self {
             inner,
             head: Some(init),
             decrypt_tail: 0,
             cipher,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::Abridged;
+
+    #[test]
+    fn signed_dc_is_encrypted_after_the_abridged_tag() {
+        for dc in [-4, 4, 203] {
+            let t = Obfuscated::for_dc(Abridged::new(), dc);
+            let mut head = t.head.unwrap();
+            let mut cipher = ObfuscatedCipher::new(&head);
+            cipher.encrypt(&mut head);
+            assert_eq!(&head[56..60], &[0xef; 4]);
+            assert_eq!(&head[60..62], &dc.to_le_bytes());
         }
     }
 }

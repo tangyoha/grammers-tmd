@@ -35,6 +35,17 @@ pub use configuration::{
 };
 pub use errors::{InvocationError, ReadError, RpcError};
 pub use net::ServerAddr;
+
+/// Open only the configured TCP stream, including SOCKS negotiation and TCP_NODELAY.
+/// Used by transports that own their own MTProto session and reconnect lifecycle.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn connect_stream(addr: &ServerAddr) -> std::io::Result<tokio::net::TcpStream> {
+    Ok(match net::NetStream::connect(addr).await? {
+        net::NetStream::Tcp(stream) => stream,
+        #[cfg(feature = "proxy")]
+        net::NetStream::ProxySocks5(stream) => stream.into_inner(),
+    })
+}
 pub use sender::{PoolWatch, RequestGate, Sender, connect, connect_with_auth, generate_auth_key};
 pub use sender_pool::{SenderPool, SenderPoolFatHandle, SenderPoolHandle, SenderPoolRunner};
 pub use updates_receiver::UpdatesReceiver;

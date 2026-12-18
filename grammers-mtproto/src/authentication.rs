@@ -271,16 +271,65 @@ pub fn step2(
     res
 }
 
+/// Continue a temporary key exchange. `Some` selects a closed set of keys
+/// for the authenticated CDN DC, including the fail-closed empty case.
+pub fn step2_temporary(
+    data: Step1,
+    response: tl::enums::ResPq,
+    dc: i32,
+    expires_in: i32,
+    cdn_keys: Option<&[(i64, rsa::Key)]>,
+) -> Result<(tl::functions::ReqDhParams, Step2), Error> {
+    if dc == 0 || expires_in <= 0 || (dc < 0 && cdn_keys.is_some()) {
+        return Err(Error::DhParamsFail);
+    }
+    let mut random_bytes = [0; 256];
+    getrandom::fill(&mut random_bytes).map_err(|_| Error::DhParamsFail)?;
+    do_step2_with(
+        data,
+        response,
+        &random_bytes,
+        Some((dc, expires_in)),
+        cdn_keys,
+    )
+}
+
 fn do_step2(
     data: Step1,
     response: tl::enums::ResPq,
     random_bytes: &[u8; 32 + 224],
+) -> Result<(tl::functions::ReqDhParams, Step2), Error> {
+    do_step2_with(data, response, random_bytes, None, None)
+}
+
+fn do_step2_with(
+    data: Step1,
+    response: tl::enums::ResPq,
+    random_bytes: &[u8; 32 + 224],
+    temporary: Option<(i32, i32)>,
+    cdn_keys: Option<&[(i64, rsa::Key)]>,
 ) -> Result<(tl::functions::ReqDhParams, Step2), Error> {
     // Step 2. Validate the PQ response. Return `(p, q)` if it's valid.
     let Step1 { nonce } = data;
     let tl::enums::ResPq::Pq(res_pq) = response;
 
     check_nonce(&res_pq.nonce, &nonce)?;
+
+    let selected = res_pq
+        .server_public_key_fingerprints
+        .iter()
+        .find_map(|&fp| match cdn_keys {
+            Some(keys) => keys
+                .iter()
+                .find(|(id, _)| *id == fp)
+                .map(|(_, key)| (fp, Some(key))),
+            None => key_for_fingerprint(fp).map(|_| (fp, None)),
+        });
+    let Some((fingerprint, supplied)) = selected else {
+        return Err(Error::UnknownFingerprints {
+            fingerprints: res_pq.server_public_key_fingerprints.clone(),
+        });
+    };
 
     if res_pq.pq.len() != 8 {
         return Err(Error::InvalidPqSize {
@@ -327,34 +376,36 @@ fn do_step2(
 
     // "pq is a representation of a natural number (in binary big endian format)"
     // https://core.telegram.org/mtproto/auth_key#dh-exchange-initiation
-    let pq_inner_data = tl::enums::PQInnerData::Data(tl::types::PQInnerData {
-        pq: pq.to_be_bytes().to_vec(),
-        p: p_bytes.clone(),
-        q: q_bytes.clone(),
-        nonce,
-        server_nonce: res_pq.server_nonce,
-        new_nonce,
-    })
+    let pq_inner_data = if let Some((dc, expires_in)) = temporary {
+        tl::enums::PQInnerData::TempDc(tl::types::PQInnerDataTempDc {
+            pq: pq.to_be_bytes().to_vec(),
+            p: p_bytes.clone(),
+            q: q_bytes.clone(),
+            nonce,
+            server_nonce: res_pq.server_nonce,
+            new_nonce,
+            dc,
+            expires_in,
+        })
+    } else {
+        tl::enums::PQInnerData::Data(tl::types::PQInnerData {
+            pq: pq.to_be_bytes().to_vec(),
+            p: p_bytes.clone(),
+            q: q_bytes.clone(),
+            nonce,
+            server_nonce: res_pq.server_nonce,
+            new_nonce,
+        })
+    }
     .to_bytes();
-
-    // sha_digest + data + random_bytes
-    let fingerprint = match res_pq
-        .server_public_key_fingerprints
-        .iter()
-        .cloned()
-        .find(|&fingerprint| key_for_fingerprint(fingerprint).is_some())
-    {
-        Some(x) => x,
-        None => {
-            return Err(Error::UnknownFingerprints {
-                fingerprints: res_pq.server_public_key_fingerprints.clone(),
-            });
-        }
+    let builtin;
+    let key = if let Some(key) = supplied {
+        key
+    } else {
+        builtin = key_for_fingerprint(fingerprint).ok_or(Error::DhParamsFail)?;
+        &builtin
     };
-
-    // Safe to unwrap because we found it just above
-    let key = key_for_fingerprint(fingerprint).unwrap();
-    let ciphertext = rsa::encrypt_hashed(&pq_inner_data, &key, &random_bytes);
+    let ciphertext = rsa::encrypt_hashed(&pq_inner_data, key, &random_bytes);
 
     Ok((
         tl::functions::ReqDhParams {
@@ -739,6 +790,21 @@ fn key_for_fingerprint(fingerprint: i64) -> Option<rsa::Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cdn_handshake_never_uses_an_unsupplied_key() {
+        let (request, data) = step1().unwrap();
+        let response = tl::enums::ResPq::Pq(tl::types::ResPq {
+            nonce: request.nonce,
+            server_nonce: [7; 16],
+            pq: vec![0; 8],
+            server_public_key_fingerprints: vec![-3414540481677951611],
+        });
+        assert!(matches!(
+            step2_temporary(data, response, 203, 86400, Some(&[])),
+            Err(Error::UnknownFingerprints { .. })
+        ));
+    }
 
     #[test]
     fn emulate_successful_auth_key_gen_flow() -> Result<(), Error> {

@@ -17,8 +17,10 @@
 #![deny(unsafe_code)]
 
 pub mod authentication;
+pub mod binding;
 pub mod connection;
 mod deque_buffer;
+pub mod envelope;
 mod manual_tl;
 pub mod mtp;
 pub mod transport;
