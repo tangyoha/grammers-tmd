@@ -129,7 +129,7 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
 struct Request {
     body: Vec<u8>,
     file_part: bool,
-    from_pool: bool,
+    source: Source,
     state: RequestState,
     result: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
 }
@@ -138,6 +138,7 @@ enum Source {
     Direct,
     File,
     Pool,
+    Keepalive,
 }
 
 #[derive(Clone, Debug)]
@@ -282,7 +283,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         self.requests.push(Request {
             file_part: matches!(source, Source::File)
                 || req_id == tl::functions::upload::GetFile::CONSTRUCTOR_ID,
-            from_pool: matches!(source, Source::Pool),
+            source,
             body,
             state: RequestState::NotSerialized,
             result: tx,
@@ -339,7 +340,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             let due = timer.at <= now;
             let drain = due
                 && !self.requests.iter().any(|r| {
-                    r.from_pool
+                    matches!(r.source, Source::Pool)
                         && !matches!(r.state, RequestState::NotSerialized)
                         && !r.result.is_closed()
                 });
@@ -505,16 +506,24 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         // and serialized frames and sent requests must retain their IDs
         // for stream integrity and late server errors.
         self.requests.retain(|r| {
-            !(r.from_pool && matches!(r.state, RequestState::NotSerialized) && r.result.is_closed())
+            !(matches!(r.source, Source::Pool)
+                && matches!(r.state, RequestState::NotSerialized)
+                && r.result.is_closed())
         });
         let mut has_file = false;
+        let mut defer_user_requests = false;
         for request in self
             .requests
             .iter_mut()
             .filter(|r| matches!(r.state, RequestState::NotSerialized))
         {
             if self.pace_files && request.file_part && has_file {
-                break;
+                defer_user_requests = true;
+            }
+            // Preserve application order. Only an internal ping may share
+            // this frame across the backlog, still subject to the write gate.
+            if defer_user_requests && !matches!(request.source, Source::Keepalive) {
+                continue;
             }
             if let Some(msg_id) = self.state.buffer_request(&request.body) {
                 has_file |= request.file_part;
@@ -577,13 +586,14 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         let ping_id = generate_random_id();
         debug!("enqueueing keepalive ping {}", ping_id);
         let (tx, _rx) = oneshot::channel();
-        self.enqueue_body(
+        self.enqueue(
             tl::functions::PingDelayDisconnect {
                 ping_id,
                 disconnect_delay: NO_PING_DISCONNECT,
             }
             .to_bytes(),
             tx,
+            Source::Keepalive,
         );
         self.next_ping = Instant::now() + PING_DELAY;
     }
@@ -1058,6 +1068,18 @@ mod gate_tests {
                 .to_vec(),
             tx,
         );
+        // An application ping must wait behind the second file. Only the
+        // sender's own keepalive is allowed to pass that backlog.
+        let (tx, _r3) = oneshot::channel();
+        sender.enqueue_body(
+            tl::functions::PingDelayDisconnect {
+                ping_id: 1,
+                disconnect_delay: NO_PING_DISCONNECT,
+            }
+            .to_bytes(),
+            tx,
+        );
+        sender.on_ping_timeout();
         sender.try_fill_write();
         assert!(matches!(
             sender.requests[0].state,
@@ -1066,6 +1088,14 @@ mod gate_tests {
         assert!(matches!(
             sender.requests[1].state,
             RequestState::NotSerialized
+        ));
+        assert!(matches!(
+            sender.requests[2].state,
+            RequestState::NotSerialized
+        ));
+        assert!(matches!(
+            sender.requests[3].state,
+            RequestState::Serialized(_)
         ));
         assert!(frames.0.lock().unwrap().is_empty());
         timeout(Duration::from_secs(3), async {

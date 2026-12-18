@@ -387,9 +387,7 @@ impl SenderPoolRunner {
                             }
                         },
                     };
-                if !tx.is_closed() {
-                    let _ = connection.rpc_tx.send(Rpc { body, tx });
-                }
+                dispatch_rpc(&connection.rpc_tx, body, tx);
                 ControlFlow::Continue(())
             }
             Request::CheckRetry {
@@ -634,6 +632,20 @@ impl SenderPoolRunner {
     }
 }
 
+fn dispatch_rpc(rpc_tx: &mpsc::UnboundedSender<Rpc>, body: Vec<u8>, tx: Reply) {
+    if tx.is_closed() {
+        return;
+    }
+    // The sender may retire between selection and enqueue. Let the caller's
+    // retry policy decide whether to retry. The RPC never reached the wire.
+    if let Err(mpsc::error::SendError(rpc)) = rpc_tx.send(Rpc { body, tx }) {
+        let _ = rpc.tx.send(Err(InvocationError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection closed before RPC dispatch",
+        ))));
+    }
+}
+
 async fn run_sender(
     mut sender: DcSender,
     mut rpc_rx: mpsc::UnboundedReceiver<Rpc>,
@@ -828,6 +840,29 @@ mod cancellation_tests {
                 Some([7; 256])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_reports_connection_loss_but_skips_cancelled_calls() {
+        let (rpc_tx, rpc_rx) = mpsc::unbounded_channel();
+        drop(rpc_rx);
+        let (tx, rx) = oneshot::channel();
+        dispatch_rpc(&rpc_tx, vec![0; 4], tx);
+        let result = rx
+            .await
+            .expect("connection retirement must not drop the reply");
+        assert!(matches!(
+            result, Err(InvocationError::Io(err)) if err.kind() == std::io::ErrorKind::ConnectionReset
+        ));
+
+        let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        dispatch_rpc(&rpc_tx, vec![0; 4], tx);
+        assert!(matches!(
+            rpc_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
