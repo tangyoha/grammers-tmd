@@ -49,10 +49,17 @@ fn increment(data: &mut [u8]) {
 
 /// Encrypt the given data, prefixing it with a hash before, using RSA.
 pub fn encrypt_hashed(data: &[u8], key: &Key, random_bytes: &[u8; 224]) -> Vec<u8> {
+    try_encrypt_hashed(data, key, random_bytes).expect("invalid server key or RSA pad")
+}
+
+/// Fallible MTProto RSA_PAD for an authenticated server key.
+pub fn try_encrypt_hashed(data: &[u8], key: &Key, random_bytes: &[u8; 224]) -> Option<Vec<u8>> {
     // https://core.telegram.org/mtproto/auth_key#41-rsa-paddata-server-public-key-mentioned-above-is-implemented-as-follows
 
     // data_with_padding := data + random_padding_bytes; -- where random_padding_bytes are chosen so that the resulting length of data_with_padding is precisely 192 bytes, and data is the TL-serialized data to be encrypted as before. One has to check that data is not longer than 144 bytes.
-    assert!(data.len() <= 144);
+    if data.len() > 144 || key.n.bits() != 2048 || key.e.bits() > 32 || key.e <= BigUint::ONE {
+        return None;
+    }
     let data_with_padding = {
         let mut buffer = Vec::with_capacity(192);
         buffer.extend(data);
@@ -66,7 +73,12 @@ pub fn encrypt_hashed(data: &[u8], key: &Key, random_bytes: &[u8; 224]) -> Vec<u
     // a random 32-byte temp_key is generated.
     let mut temp_key: [u8; 32] = random_bytes[192..192 + 32].try_into().unwrap();
 
+    let mut attempts = 0;
     let key_aes_encrypted = loop {
+        attempts += 1;
+        if attempts > 64 {
+            return None;
+        }
         // data_with_hash := data_pad_reversed + SHA256(temp_key + data_with_padding); -- after this assignment, data_with_hash is exactly 224 bytes long.
         let mut data_with_hash = {
             let mut buffer = Vec::with_capacity(224);
@@ -116,7 +128,7 @@ pub fn encrypt_hashed(data: &[u8], key: &Key, random_bytes: &[u8; 224]) -> Vec<u
         block.insert(0, 0);
     }
 
-    block
+    Some(block)
 }
 
 #[cfg(test)]

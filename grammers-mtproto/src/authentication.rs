@@ -419,7 +419,8 @@ fn do_step2_with(
         builtin = key_for_fingerprint(fingerprint).ok_or(Error::DhParamsFail)?;
         &builtin
     };
-    let ciphertext = rsa::encrypt_hashed(&pq_inner_data, key, &random_bytes);
+    let ciphertext =
+        rsa::try_encrypt_hashed(&pq_inner_data, key, &random_bytes).ok_or(Error::DhParamsFail)?;
 
     Ok((
         tl::functions::ReqDhParams {
@@ -998,6 +999,22 @@ mod tests {
                 server_nonce: stage.server_nonce,
                 new_nonce_hash2: proof,
             });
+            if attempt == 1 {
+                for bad_nonce in [true, false] {
+                    let mut bad = retry.clone();
+                    let tl::enums::SetClientDhParamsAnswer::DhGenRetry(ref mut r) = bad else {
+                        unreachable!()
+                    };
+                    if bad_nonce {
+                        r.nonce[0] ^= 1;
+                    } else {
+                        r.new_nonce_hash2[0] ^= 1;
+                    }
+                    assert!(
+                        retry_step3(stage.clone(), params.clone(), previous.clone(), bad).is_err()
+                    );
+                }
+            }
             let result = retry_step3(stage.clone(), params.clone(), previous.clone(), retry);
             if attempt == 5 {
                 assert!(matches!(result, Err(Error::DhGenFail)));
@@ -1013,6 +1030,16 @@ mod tests {
                 tl::enums::ClientDhInnerData::from_bytes(&client.encrypted_data[20..]).unwrap();
             assert_eq!(inner.retry_id.to_le_bytes(), Sha1::digest(key)[..8]);
             assert_eq!(next.attempts, attempt + 1);
+            let mut new_key = [0; 256];
+            let b = next.gab.to_bytes_be();
+            new_key[256 - b.len()..].copy_from_slice(&b);
+            let ok = tl::enums::SetClientDhParamsAnswer::DhGenOk(tl::types::DhGenOk {
+                nonce: stage.nonce,
+                server_nonce: stage.server_nonce,
+                new_nonce_hash1: AuthKey::from_bytes(new_key)
+                    .calc_new_nonce_hash(&stage.new_nonce, 1),
+            });
+            assert_eq!(create_key(next.clone(), ok)?.auth_key, new_key);
             previous = next;
         }
         let response = tl::enums::SetClientDhParamsAnswer::from_bytes(&step3_response).unwrap();
