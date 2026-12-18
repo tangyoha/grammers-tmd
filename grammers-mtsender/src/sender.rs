@@ -6,6 +6,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{io, thread};
@@ -14,9 +15,9 @@ use grammers_mtproto::transport::Transport;
 use grammers_mtproto::{MAX_REQUEST_SIZE, mtp};
 use grammers_mtproto::{MsgId, authentication, connection};
 use grammers_session::updates::UpdatesLike;
-use grammers_tl_types::{self as tl, Deserializable, RemoteCall};
+use grammers_tl_types::{self as tl, Deserializable, Identifiable, RemoteCall};
 use tl::Serializable;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::time::{Instant, sleep_until};
@@ -59,6 +60,60 @@ pub(crate) fn generate_random_id() -> i64 {
     LAST_ID.fetch_add(1, Ordering::SeqCst)
 }
 
+/// One snapshot of the owner's policy for established pool sockets.
+/// Direct senders use their own deadlines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolWatch {
+    Disabled,
+    Running {
+        silence: Duration,
+        /// Cumulative, non-overlapping waits, including the current one.
+        total_pause: Duration,
+        paused_until: Option<Instant>,
+    },
+    Stopped,
+}
+
+/// An optional process-wide gate supplied by the owner of a set of senders.
+/// Observe errors at decode time even if the RPC consumer has been dropped.
+/// Methods must not call back into the sender.
+pub trait RequestGate: Send + Sync {
+    fn observe(&self, error: &InvocationError);
+    fn blocked_until(&self) -> Option<Instant>;
+
+    /// Optional receive deadline for connections owned by the pool.
+    fn pool_watch(&self) -> PoolWatch {
+        PoolWatch::Disabled
+    }
+
+    /// Opt in before sending. Each frame then contains at most one
+    /// upload.getFile, including requests that MTProto needs to resend.
+    fn pace_file_frames(&self) -> bool {
+        false
+    }
+
+    /// Return a future deadline if the frame must wait. With reserve=true
+    /// and no deadline, charge this write attempt atomically across sockets.
+    fn file_deadline(&self, _reserve: bool) -> Option<Instant> {
+        None
+    }
+}
+
+pub(crate) struct ReceiveDeadline {
+    at: Instant,
+    counted: Duration,
+}
+
+impl ReceiveDeadline {
+    fn extend(&mut self, total: Duration, resume: Option<Instant>) {
+        self.at += total.saturating_sub(self.counted);
+        self.counted = total;
+        if let Some(resume) = resume {
+            self.at = self.at.max(resume);
+        }
+    }
+}
+
 /// Manages enqueuing requests, matching them to their response, and IO.
 pub struct Sender<T: Transport, M: mtp::Mtp> {
     stream: NetStream,
@@ -66,12 +121,23 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
     state: connection::State<T, M>,
     requests: Vec<Request>,
     next_ping: Instant,
+    gate: Option<Arc<dyn RequestGate>>,
+    pace_files: bool,
+    last_input: Option<(usize, usize)>,
 }
 
 struct Request {
     body: Vec<u8>,
+    file_part: bool,
+    from_pool: bool,
     state: RequestState,
     result: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
+}
+
+enum Source {
+    Direct,
+    File,
+    Pool,
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +174,22 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             state: connection::State::new(transport, mtp),
             requests: vec![],
             next_ping: Instant::now() + PING_DELAY,
+            gate: None,
+            pace_files: false,
+            last_input: None,
         })
+    }
+
+    pub fn set_request_gate(&mut self, gate: Arc<dyn RequestGate>) {
+        self.pace_files = gate.pace_file_frames();
+        self.gate = Some(gate);
+    }
+
+    /// Bytes consumed in whole packets and bytes still awaiting a complete
+    /// transport packet in the last successful step. Neither identifies an RPC.
+    /// A write or timer event does not count as input.
+    pub fn last_input(&self) -> Option<(usize, usize)> {
+        self.last_input
     }
 
     /// Shutdown the connection.
@@ -137,10 +218,38 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             .and_then(|vec| R::Return::from_bytes(&vec).map_err(|err| err.into()))
     }
 
-    pub(crate) fn enqueue_body(
+    pub fn enqueue_body(
         &mut self,
         body: Vec<u8>,
         tx: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
+    ) {
+        self.enqueue(body, tx, Source::Direct);
+    }
+
+    pub(crate) fn enqueue_from_pool(
+        &mut self,
+        body: Vec<u8>,
+        tx: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
+    ) {
+        if !tx.is_closed() {
+            self.enqueue(body, tx, Source::Pool);
+        }
+    }
+
+    /// Mark a file RPC even when initConnection wraps its constructor.
+    pub fn enqueue_file_body(
+        &mut self,
+        body: Vec<u8>,
+        tx: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
+    ) {
+        self.enqueue(body, tx, Source::File);
+    }
+
+    fn enqueue(
+        &mut self,
+        body: Vec<u8>,
+        tx: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
+        source: Source,
     ) {
         assert!(body.len() >= 4);
         let req_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
@@ -150,6 +259,9 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         );
 
         self.requests.push(Request {
+            file_part: matches!(source, Source::File)
+                || req_id == tl::functions::upload::GetFile::CONSTRUCTOR_ID,
+            from_pool: matches!(source, Source::Pool),
             body,
             state: RequestState::NotSerialized,
             result: tx,
@@ -172,6 +284,99 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         }
     }
 
+    fn pool_watch(&self) -> PoolWatch {
+        self.gate
+            .as_ref()
+            .map_or(PoolWatch::Disabled, |g| g.pool_watch())
+    }
+
+    fn pool_error(&mut self, kind: io::ErrorKind) -> ReadError {
+        let err = ReadError::Io(kind.into());
+        self.on_error(&err);
+        err
+    }
+
+    /// Ignore outbound pings when measuring silence. Keep earlier requests
+    /// until a late response can be ruled out by the idle policy. Never let
+    /// a newly queued RPC renew the lifetime of an already stale socket.
+    pub(crate) async fn pool_step(
+        &mut self,
+        deadline: &mut Option<ReceiveDeadline>,
+    ) -> Result<Vec<UpdatesLike>, ReadError> {
+        let (limit, waits, resume) = match self.pool_watch() {
+            PoolWatch::Disabled => return self.step().await,
+            PoolWatch::Stopped => return Err(self.pool_error(io::ErrorKind::ConnectionAborted)),
+            PoolWatch::Running {
+                silence,
+                total_pause,
+                paused_until,
+            } => (silence, total_pause, paused_until),
+        };
+        let result = if let Some(timer) = deadline {
+            timer.extend(waits, resume);
+            let now = Instant::now();
+            let due = timer.at <= now;
+            let drain = due
+                && !self.requests.iter().any(|r| {
+                    r.from_pool
+                        && !matches!(r.state, RequestState::NotSerialized)
+                        && !r.result.is_closed()
+                });
+            // A recheck must not move the actual silence deadline. A new
+            // RPC arriving during the grace period re-evaluates it too.
+            let wake = if due && !drain {
+                now + limit.min(Duration::from_secs(4))
+            } else {
+                timer.at
+            };
+            // Poll ready input first, including a late error or partial
+            // reply. Once overdue, only an already started frame with
+            // live callers may finish. Never serialize a new request
+            // that would keep a silent socket alive for another deadline.
+            let read_only = due && (drain || !self.state.frame_started());
+            match tokio::time::timeout_at(wake, self.step_io(read_only)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    if drain
+                        && let PoolWatch::Running {
+                            total_pause,
+                            paused_until,
+                            ..
+                        } = self.pool_watch()
+                    {
+                        timer.extend(total_pause, paused_until);
+                        if timer.at <= Instant::now() {
+                            return Err(self.pool_error(io::ErrorKind::TimedOut));
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            self.step().await?
+        };
+        if (deadline.is_none() || self.last_input.is_some())
+            && let PoolWatch::Running {
+                total_pause,
+                paused_until,
+                ..
+            } = self.pool_watch()
+        {
+            *deadline = self
+                .requests
+                .iter()
+                .any(|r| matches!(r.state, RequestState::Sent(_)))
+                .then(|| {
+                    let now = Instant::now();
+                    ReceiveDeadline {
+                        at: now.max(paused_until.unwrap_or(now)) + limit,
+                        counted: total_pause,
+                    }
+                });
+        }
+        Ok(result)
+    }
+
     /// Step network events, writing and reading at the same time.
     ///
     /// Updates received during this step, if any, are returned.
@@ -179,11 +384,48 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     /// If an error is returned, the connection should be treated
     /// as dead and the sender instance recreated.
     pub async fn step(&mut self) -> Result<Vec<UpdatesLike>, ReadError> {
-        self.try_fill_write();
+        self.step_io(false).await
+    }
 
-        let (mut reader, mut writer) = self.stream.split();
-        let sleep = sleep_until(self.next_ping);
+    async fn step_io(&mut self, read_only: bool) -> Result<Vec<UpdatesLike>, ReadError> {
+        self.last_input = None;
+        // Continue reading (including longer wait notifications) and finish
+        // any frame partially sent. Do not enqueue new RPCs or resend a
+        // bad message until the shared deadline has elapsed.
+        let gate = &self.gate;
+        let blocked = gate
+            .as_ref()
+            .and_then(|g| g.blocked_until())
+            .filter(|&t| t > Instant::now());
+        if !read_only && blocked.is_none() {
+            self.try_fill_write();
+        }
+
+        let (mut reader, writer) = self.stream.split();
+        let started = self.state.frame_started();
+        let file_frame = self.pace_files
+            && !started
+            && self
+                .requests
+                .iter()
+                .any(|r| r.file_part && matches!(r.state, RequestState::Serialized(_)));
+        let blocked = if file_frame && blocked.is_none() {
+            self.gate.as_ref().and_then(|g| g.file_deadline(false))
+        } else {
+            blocked
+        };
+        let sleep = sleep_until(blocked.unwrap_or(self.next_ping));
         let (read, write) = self.state.io_buffers();
+        // An incomplete frame exhausted the fixed-size input buffer. An empty
+        // read would also return zero, falsely signalling a socket close.
+        if read.is_empty() {
+            let error = ReadError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MTProto receive buffer full",
+            ));
+            self.on_error(&error);
+            return Err(error);
+        }
 
         trace!(
             "reading bytes and sending up to {} bytes via network",
@@ -193,14 +435,31 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             n = reader.read(read) => {
                 n.map_err(ReadError::Io).and_then(|n| self.on_net_read(n))
             }
-            n = writer.write(write), if !write.is_empty() => {
-                n.map_err(ReadError::Io).map(|n| {
-                    self.on_net_write(n);
-                    Vec::new()
-                })
+            ready = writer.writable(), if !read_only && !write.is_empty() && (started || blocked.is_none()) => {
+                // Another sender can learn of a pause while this socket is
+                // awaiting readiness. Recheck just before the first byte.
+                let paused = !started && self.gate.as_ref()
+                    .and_then(|g| g.blocked_until()).is_some_and(|t| t > Instant::now());
+                if paused || (file_frame && self.gate.as_ref()
+                    .and_then(|g| g.file_deadline(true)).is_some()) {
+                    Ok(Vec::new())
+                } else {
+                    match ready.and_then(|_| writer.try_write(write)) {
+                        Ok(0) => Err(ReadError::Io(io::ErrorKind::WriteZero.into())),
+                        Ok(n) => {
+                            self.on_net_write(n);
+                            Ok(Vec::new())
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Vec::new()),
+                        Err(e) => Err(ReadError::Io(e)),
+                    }
+                }
             }
-            _ = sleep => {
-                self.on_ping_timeout();
+            _ = sleep, if !read_only => {
+                if blocked.is_none() && self.gate.as_ref()
+                    .and_then(|g| g.blocked_until()).is_none_or(|t| t <= Instant::now()) {
+                    self.on_ping_timeout();
+                }
                 Ok(Vec::new())
             }
         };
@@ -220,13 +479,24 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             return;
         }
 
-        // TODO add a test to make sure we only ever send the same request once
+        // The caller may have timed out while the gate was paused. Do not
+        // put stale pool RPCs on the wire. Internal pings have no listener,
+        // and serialized frames and sent requests must retain their IDs
+        // for stream integrity and late server errors.
+        self.requests.retain(|r| {
+            !(r.from_pool && matches!(r.state, RequestState::NotSerialized) && r.result.is_closed())
+        });
+        let mut has_file = false;
         for request in self
             .requests
             .iter_mut()
             .filter(|r| matches!(r.state, RequestState::NotSerialized))
         {
+            if self.pace_files && request.file_part && has_file {
+                break;
+            }
             if let Some(msg_id) = self.state.buffer_request(&request.body) {
+                has_file |= request.file_part;
                 // Note how only NotSerialized become Serialized.
                 // Nasty bugs that take ~2h to find occur otherwise!
                 // (e.g. infinite loops leading to transport flood.)
@@ -253,6 +523,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     /// This won't cause `ReadError::Io`, but yet another enum would be overkill.
     fn on_net_read(&mut self, n: usize) -> Result<Vec<UpdatesLike>, ReadError> {
         self.state.handle_net_read(n)?;
+        let available = self.state.buffered_input_len();
 
         // TODO the buffer might have multiple transport packets, what should happen with the
         // updates successfully read if subsequent packets fail to be deserialized properly?
@@ -260,6 +531,8 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         while let Some(result) = self.state.unpack_next() {
             self.process_mtp_buffer(result?, &mut updates);
         }
+        let buffered = self.state.buffered_input_len();
+        self.last_input = Some((available - buffered, buffered));
         Ok(updates)
     }
 
@@ -296,6 +569,9 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
 
     /// Handle errors that occured while performing I/O.
     fn on_error(&mut self, error: &ReadError) {
+        if let Some(gate) = &self.gate {
+            gate.observe(&InvocationError::from(error.clone()));
+        }
         warn!(
             "marking all {} request(s) as failed: {}",
             self.requests.len(),
@@ -420,13 +696,20 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         if let Some(req) = self.pop_request(error.msg_id) {
             debug!(error = ?error.error, "got rpc error");
             let x = req.body.as_slice();
-            drop(
-                req.result.send(Err(InvocationError::Rpc(
-                    RpcError::from(error.error)
-                        .with_caused_by(u32::from_le_bytes([x[0], x[1], x[2], x[3]])),
-                ))),
+            let error = InvocationError::Rpc(
+                RpcError::from(error.error)
+                    .with_caused_by(u32::from_le_bytes([x[0], x[1], x[2], x[3]])),
             );
+            if let Some(gate) = &self.gate {
+                gate.observe(&error);
+            }
+            drop(req.result.send(Err(error)));
         } else {
+            // Service messages generated inside MTProto (for example
+            // get_future_salts) have no entry in the user's request list.
+            if let Some(gate) = &self.gate {
+                gate.observe(&InvocationError::Rpc(RpcError::from(error.error)));
+            }
             info!(
                 error = ?error.msg_id,
                 "got rpc error but no such request is saved",
@@ -487,12 +770,19 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     fn process_deserialize_error(&mut self, failure: mtp::DeserializationFailure) {
         if let Some(req) = self.pop_request(failure.msg_id) {
             debug!(error = ?failure.error, "got deserialization failure");
-            drop(req.result.send(Err(InvocationError::from(failure.error))));
+            let error = InvocationError::from(failure.error);
+            if let Some(gate) = &self.gate {
+                gate.observe(&error);
+            }
+            drop(req.result.send(Err(error)));
         } else {
             info!(
                 error = ?failure.error,
                 "got deserialization failure but no such request is saved",
             );
+            if let Some(gate) = &self.gate {
+                gate.observe(&InvocationError::from(failure.error));
+            }
         }
     }
 
@@ -527,13 +817,340 @@ impl<T: Transport> Sender<T, mtp::Encrypted> {
     }
 }
 
+#[cfg(test)]
+mod pool_tests;
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use grammers_mtproto::transport::{Error::BadStatus, Full};
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+    use tokio::{net::TcpListener, time::timeout};
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<(u32, Option<u32>)>>);
+
+    #[tokio::test]
+    async fn read_progress_distinguishes_equal_partial_lengths_across_packets() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let mut sender = Sender::connect(Full::new(), mtp::Plain::new(), addr)
+            .await
+            .unwrap();
+        let _peer = server.accept().await.unwrap();
+        let mut transport = Full::new();
+        let mut bytes = Vec::new();
+        for id in [1i64, 5] {
+            let mut packet = grammers_mtproto::DequeBuffer::with_capacity(140 << 10, 8);
+            packet.extend_back(&0i64.to_le_bytes());
+            packet.extend_back(&id.to_le_bytes());
+            packet.extend_back(&(128i32 << 10).to_le_bytes());
+            packet.extend_back(&vec![0; 128 << 10]);
+            transport.pack(&mut packet);
+            bytes.extend_from_slice(packet.as_ref());
+        }
+        // Drive the decoder directly to ensure both packet boundaries land
+        // in the exact same places on every OS, regardless of TCP coalescing.
+        let frame = bytes.len() / 2;
+        let first = 80 << 10;
+        let mut begin = 0;
+        for (end, expected) in [
+            (first, (0, first)),
+            (frame + first, (frame, first)),
+            (2 * frame, (frame, 0)),
+        ] {
+            sender.state.io_buffers().0[..end - begin].copy_from_slice(&bytes[begin..end]);
+            sender.on_net_read(end - begin).unwrap();
+            assert_eq!(sender.last_input(), Some(expected));
+            begin = end;
+        }
+        let (tx, _rx) = oneshot::channel();
+        sender.enqueue_body(vec![0; 8], tx);
+        timeout(Duration::from_secs(2), sender.step())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sender.last_input(), None);
+    }
+
+    impl RequestGate for Events {
+        fn blocked_until(&self) -> Option<Instant> {
+            None
+        }
+        fn observe(&self, error: &InvocationError) {
+            self.0.lock().unwrap().push(match error {
+                InvocationError::Transport(BadStatus { status })
+                | InvocationError::Deserialize(mtp::DeserializeError::Transport(BadStatus {
+                    status,
+                })) => (*status, None),
+                InvocationError::Rpc(e) => (e.code as u32, e.value),
+                _ => (0, None),
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_plain_handshake_reports_transport_limits() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let events = Arc::new(Events::default());
+        let rejecting = async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            stream.read_u32_le().await.unwrap();
+            stream.write_all(&(-429_i32).to_le_bytes()).await.unwrap();
+            let mut buf = [0; 128];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        };
+        let fresh = connect_fresh(Full::new(), addr, Some(events.clone()), None);
+        let (result, _) = timeout(Duration::from_secs(2), async {
+            tokio::join!(fresh, rejecting)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(*events.0.lock().unwrap(), [(429, None)]);
+    }
+
+    #[tokio::test]
+    async fn paced_frames_are_separate_and_rechecked_after_serialization() {
+        #[derive(Default)]
+        struct Frames(Mutex<Vec<Instant>>);
+        impl RequestGate for Frames {
+            fn blocked_until(&self) -> Option<Instant> {
+                None
+            }
+            fn observe(&self, _: &InvocationError) {}
+            fn pace_file_frames(&self) -> bool {
+                true
+            }
+            fn file_deadline(&self, reserve: bool) -> Option<Instant> {
+                let now = Instant::now();
+                let mut frames = self.0.lock().unwrap();
+                if let Some(&prev) = frames.last() {
+                    let until = prev + Duration::from_millis(80);
+                    if until > now {
+                        return Some(until);
+                    }
+                }
+                if reserve {
+                    frames.push(now);
+                }
+                None
+            }
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let mut sender =
+            Sender::connect(Full::new(), mtp::Encrypted::build().finish([7; 256]), addr)
+                .await
+                .unwrap();
+        let (_peer, _) = server.accept().await.unwrap();
+        let frames = Arc::new(Frames::default());
+        sender.set_request_gate(frames.clone());
+        let (tx, _r1) = oneshot::channel();
+        sender.enqueue_file_body(vec![0; 8], tx);
+        let (tx, _r2) = oneshot::channel();
+        sender.enqueue_body(
+            tl::functions::upload::GetFile::CONSTRUCTOR_ID
+                .to_le_bytes()
+                .to_vec(),
+            tx,
+        );
+        sender.try_fill_write();
+        assert!(matches!(
+            sender.requests[0].state,
+            RequestState::Serialized(_)
+        ));
+        assert!(matches!(
+            sender.requests[1].state,
+            RequestState::NotSerialized
+        ));
+        assert!(frames.0.lock().unwrap().is_empty());
+        timeout(Duration::from_secs(3), async {
+            while sender
+                .requests
+                .iter()
+                .any(|r| !matches!(r.state, RequestState::Sent(_)))
+            {
+                sender.step().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let charges = frames.0.lock().unwrap();
+        assert!(charges.len() >= 2);
+        assert!(
+            charges
+                .windows(2)
+                .all(|pair| pair[1].duration_since(pair[0]) >= Duration::from_millis(80))
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_a_fully_serialized_but_unsent_frame_until_the_gate_reopens() {
+        struct Pause(Instant);
+        impl RequestGate for Pause {
+            fn blocked_until(&self) -> Option<Instant> {
+                Some(self.0)
+            }
+            fn observe(&self, _: &InvocationError) {}
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let mut sender = Sender::connect(Full::new(), mtp::Plain::new(), addr)
+            .await
+            .unwrap();
+        let (mut peer, _) = server.accept().await.unwrap();
+        let (tx, _rx) = oneshot::channel();
+        sender.enqueue_body(vec![0; 4], tx);
+        sender.try_fill_write();
+        assert!(!sender.state.can_buffer_requests());
+        sender.set_request_gate(Arc::new(Pause(Instant::now() + Duration::from_secs(30))));
+        assert!(
+            timeout(Duration::from_millis(50), sender.step())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            peer.try_read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // A stale deadline must neither spin nor keep the frame blocked.
+        sender.set_request_gate(Arc::new(Pause(Instant::now() - Duration::from_secs(1))));
+        timeout(Duration::from_secs(2), sender.step())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(2), peer.read_u32_le())
+                .await
+                .unwrap()
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_cancellation_preserves_keepalives_and_late_errors() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let mut sender = Sender::connect(Full::new(), mtp::Plain::new(), addr)
+            .await
+            .unwrap();
+        let _peer = server.accept().await.unwrap();
+        let events = Arc::new(Events::default());
+        sender.set_request_gate(events.clone());
+
+        let (tx, abandoned) = oneshot::channel();
+        sender.enqueue_from_pool(vec![0; 4], tx);
+        drop(abandoned);
+        sender.on_ping_timeout();
+        sender.try_fill_write();
+        assert_eq!(sender.requests.len(), 1, "keep only the internal ping");
+        assert!(matches!(
+            sender.requests[0].state,
+            RequestState::Serialized(_)
+        ));
+        timeout(Duration::from_secs(2), sender.step())
+            .await
+            .unwrap()
+            .unwrap();
+
+        for (code, message) in [
+            (420, "FLOOD_WAIT_9"),
+            (401, "SESSION_REVOKED"),
+            (429, "FLOOD"),
+        ] {
+            let (tx, active) = oneshot::channel();
+            sender.enqueue_from_pool(vec![0; 4], tx);
+            sender.try_fill_write();
+            drop(active);
+            // Once serialized, a request must finish as part of its frame.
+            timeout(Duration::from_secs(2), sender.step())
+                .await
+                .unwrap()
+                .unwrap();
+            sender.try_fill_write();
+            let RequestState::Sent(pair) = &sender.requests[1].state else {
+                panic!("lost sent request")
+            };
+            sender.process_error(mtp::RpcResultError {
+                msg_id: pair.msg_id,
+                error: tl::types::RpcError {
+                    error_code: code,
+                    error_message: message.to_owned(),
+                },
+            });
+            assert_eq!(sender.requests.len(), 1);
+        }
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [(420, Some(9)), (401, None), (429, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_service_errors_do_not_require_a_saved_user_request() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let events = Arc::new(Events::default());
+        let mut sender = Sender::connect(Full::new(), mtp::Plain::new(), addr)
+            .await
+            .unwrap();
+        sender.set_request_gate(events.clone());
+        let id = sender.state.buffer_request(&[0; 4]).unwrap();
+        sender.process_error(mtp::RpcResultError {
+            msg_id: id,
+            error: tl::types::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_9".to_owned(),
+            },
+        });
+        assert_eq!(*events.0.lock().unwrap(), [(420, Some(9))]);
+    }
+}
+
 /// Helper function to [`Sender::connect`] a plain transport and [`generate_auth_key`] on it.
 pub async fn connect<T: Transport>(
     transport: T,
     addr: ServerAddr,
 ) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    let sender = Sender::connect(transport, mtp::Plain::new(), addr).await?;
-    generate_auth_key(sender).await
+    connect_fresh(transport, addr, None, None).await
+}
+
+pub(crate) async fn connect_fresh<T: Transport>(
+    transport: T,
+    addr: ServerAddr,
+    gate: Option<Arc<dyn RequestGate>>,
+    salts: Option<Arc<dyn mtp::SaltStore>>,
+) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
+    let mut sender = Sender::connect(transport, mtp::Plain::new(), addr).await?;
+    // Transport errors during DH must reach the same gate as encrypted RPCs.
+    if let Some(gate) = gate {
+        sender.set_request_gate(gate);
+    }
+    let mut sender = generate_auth_key(sender).await?;
+    if let Some(store) = salts {
+        sender.state.mtp = sender.state.mtp.with_salt_store(store);
+    }
+    Ok(sender)
 }
 
 /// Uses the input plain sender to carry the Authorization Key generation process,
@@ -563,6 +1180,9 @@ pub async fn generate_auth_key<T: Transport>(
         state: sender.state.into_encrypted(auth),
         requests: sender.requests,
         next_ping: Instant::now() + PING_DELAY,
+        gate: sender.gate,
+        pace_files: sender.pace_files,
+        last_input: None,
     })
 }
 

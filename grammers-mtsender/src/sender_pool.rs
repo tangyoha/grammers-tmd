@@ -21,7 +21,7 @@ use grammers_session::updates::UpdatesLike;
 use grammers_tl_types::{self as tl, Deserializable, enums};
 use tokio::task::AbortHandle;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::sleep,
 };
@@ -29,18 +29,20 @@ use tracing::{debug, info, warn};
 
 use crate::configuration::{ConnectionParams, RetryContext};
 use crate::errors::{InvocationError, ReadError};
-use crate::{Sender, ServerAddr, connect, connect_with_auth};
+use crate::{Sender, ServerAddr, sender::connect_fresh};
 
 /// How long to wait after warning the user that the updates was dropped.
 const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
 
 type InvokeResponse = Vec<u8>;
+type Reply = oneshot::Sender<Result<InvokeResponse, InvocationError>>;
+type DcSender = Sender<Box<dyn transport::Transport + Send>, mtp::Encrypted>;
 
 enum Request {
     Invoke {
         dc_id: i32,
         body: Vec<u8>,
-        tx: oneshot::Sender<Result<InvokeResponse, InvocationError>>,
+        tx: Reply,
     },
     CheckRetry {
         error: InvocationError,
@@ -56,7 +58,7 @@ enum Request {
 
 struct Rpc {
     body: Vec<u8>,
-    tx: oneshot::Sender<Result<InvokeResponse, InvocationError>>,
+    tx: Reply,
 }
 
 struct ConnectionInfo {
@@ -115,6 +117,10 @@ pub struct SenderPoolRunner {
     connection_params: ConnectionParams,
     request_rx: mpsc::UnboundedReceiver<Request>,
     updates_tx: mpsc::Sender<UpdatesLike>,
+    home_options_tx: Option<oneshot::Sender<Vec<tl::enums::DcOption>>>,
+    first_setup: Option<watch::Sender<&'static str>>,
+    request_gate: Option<Arc<dyn crate::RequestGate>>,
+    salt_store: Option<Arc<dyn mtp::SaltStore>>,
     connections: Vec<ConnectionInfo>,
     connection_pool: JoinSet<Result<(), ReadError>>,
 }
@@ -277,6 +283,10 @@ impl SenderPool {
                 connection_params,
                 request_rx,
                 updates_tx,
+                home_options_tx: None,
+                first_setup: None,
+                request_gate: None,
+                salt_store: None,
                 connections: Vec::new(),
                 connection_pool: JoinSet::new(),
             },
@@ -291,6 +301,34 @@ impl SenderPool {
 }
 
 impl SenderPoolRunner {
+    /// Observe only the first transport setup. Values are fixed labels and
+    /// never contain an endpoint, error string or request body. There is no
+    /// new request, retry policy or dependency on the observer being alive.
+    pub fn watch_first_setup(&mut self) -> watch::Receiver<&'static str> {
+        let (tx, rx) = watch::channel("pending");
+        self.first_setup = Some(tx);
+        rx
+    }
+
+    /// Optional per-login cache, indexed by the verified authorization key.
+    pub fn set_salt_store(&mut self, store: Arc<dyn mtp::SaltStore>) {
+        self.salt_store = Some(store);
+    }
+
+    /// Register before starting the runner, for control and newly opened DCs.
+    pub fn set_request_gate(&mut self, gate: Arc<dyn crate::RequestGate>) {
+        self.request_gate = Some(gate);
+    }
+
+    /// Receive the first successful home DC handshake's options, including
+    /// media-only routes that must stay out of the persistent session.
+    /// Register before running the pool. A second call replaces the receiver.
+    pub fn initial_home_dc_options(&mut self) -> oneshot::Receiver<Vec<tl::enums::DcOption>> {
+        let (tx, rx) = oneshot::channel();
+        self.home_options_tx = Some(tx);
+        rx
+    }
+
     /// Run the sender pool until [`SenderPoolHandle::quit`] is called or the returned future is dropped.
     ///
     /// Connections will be initiated on-demand whenever the first request to a datacenter is made.
@@ -327,22 +365,31 @@ impl SenderPoolRunner {
 
     async fn process_request(&mut self, request: Request) -> ControlFlow<()> {
         match request {
-            Request::Invoke { dc_id, body, tx } => {
-                let connection = match self
-                    .connections
-                    .iter()
-                    .find(|connection| connection.dc_id == dc_id)
-                {
-                    Some(connection) => connection,
-                    None => match self.create_connection(dc_id).await {
-                        Ok(x) => x,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return ControlFlow::Continue(());
-                        }
-                    },
-                };
-                let _ = connection.rpc_tx.send(Rpc { body, tx });
+            Request::Invoke {
+                dc_id,
+                body,
+                mut tx,
+            } => {
+                // Calls can expire in this queue behind another DC's setup.
+                if tx.is_closed() {
+                    return ControlFlow::Continue(());
+                }
+                let connection =
+                    match self.connections.iter().find(|connection| {
+                        connection.dc_id == dc_id && !connection.rpc_tx.is_closed()
+                    }) {
+                        Some(connection) => connection,
+                        None => match self.create_connection(dc_id, &mut tx).await {
+                            Ok(x) => x,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return ControlFlow::Continue(());
+                            }
+                        },
+                    };
+                if !tx.is_closed() {
+                    let _ = connection.rpc_tx.send(Rpc { body, tx });
+                }
                 ControlFlow::Continue(())
             }
             Request::CheckRetry {
@@ -382,16 +429,46 @@ impl SenderPoolRunner {
         }
     }
 
-    async fn create_connection(&mut self, dc_id: i32) -> Result<&ConnectionInfo, InvocationError> {
+    async fn create_connection(
+        &mut self,
+        dc_id: i32,
+        tx: &mut Reply,
+    ) -> Result<&ConnectionInfo, InvocationError> {
         let mut dc_option = match self.session.dc_option(dc_id)? {
             Some(x) => x,
             None => return Err(InvocationError::InvalidDc),
         };
 
-        let sender = self.connect_sender(&dc_option).await?;
+        let observer = self.first_setup.take();
+        let stage = |name: &'static str| {
+            if let Some(tx) = &observer {
+                tx.send_replace(name);
+            }
+        };
+
+        // The pool dispatches serially. A silent proxy or GetConfig must
+        // not hold all future requests after the caller's deadline. Poll a
+        // ready setup first so an available server error reaches the gate.
+        // No user RPC has been issued on this socket yet.
+        let (sender, options) = tokio::select! {
+            biased;
+            setup = self.connect_sender(&dc_option, &stage) => setup?,
+            _ = tx.closed() => return Err(InvocationError::Dropped("connection setup cancelled")),
+        };
+
+        // Never cancel a session write halfway through a configuration.
+        stage("save_config");
+        self.update_config(&options).await?;
+        if self.home_options_tx.is_some()
+            && self.session.home_dc_id().ok() == Some(dc_option.id)
+            && let Some(tx) = self.home_options_tx.take()
+        {
+            let _ = tx.send(options);
+        }
 
         dc_option.auth_key = Some(sender.auth_key());
         self.session.set_dc_option(&dc_option).await?;
+        stage("connected");
 
         let (rpc_tx, rpc_rx) = mpsc::unbounded_channel();
         let abort_handle = self.connection_pool.spawn(run_sender(
@@ -411,9 +488,27 @@ impl SenderPoolRunner {
     async fn connect_sender(
         &mut self,
         dc_option: &DcOption,
-    ) -> Result<Sender<Box<dyn transport::Transport + Send>, mtp::Encrypted>, InvocationError> {
+        stage: impl Fn(&'static str),
+    ) -> Result<(DcSender, Vec<tl::enums::DcOption>), InvocationError> {
         let transport = &self.connection_params.transport;
+        let admit = || {
+            if self
+                .request_gate
+                .as_ref()
+                .and_then(|g| g.blocked_until())
+                .is_some()
+            {
+                Err(InvocationError::Dropped("connection paused"))
+            } else {
+                Ok(())
+            }
+        };
+        admit()?;
 
+        #[cfg(feature = "proxy")]
+        let proxied = self.connection_params.proxy_url.is_some();
+        #[cfg(not(feature = "proxy"))]
+        let proxied = false;
         let address = if self.connection_params.use_ipv6 {
             dc_option.ipv6.into()
         } else {
@@ -448,33 +543,67 @@ impl SenderPoolRunner {
         };
 
         let mut sender = if let Some(auth_key) = dc_option.auth_key {
-            connect_with_auth(transport(), addr(), auth_key)
+            let mut mtp = mtp::Encrypted::build().finish(auth_key);
+            if let Some(store) = &self.salt_store {
+                mtp = mtp.with_salt_store(store.clone());
+            }
+            stage(if proxied {
+                "proxy_connect"
+            } else {
+                "tcp_connect"
+            });
+            Sender::connect(transport(), mtp, addr())
                 .await
+                .inspect_err(|error| {
+                    #[cfg(feature = "proxy")]
+                    if proxied {
+                        stage(crate::net::NetStream::proxy_failure_stage(error));
+                    }
+                    #[cfg(not(feature = "proxy"))]
+                    let _ = error;
+                })
                 .map_err(InvocationError::Io)?
         } else {
-            connect(transport(), addr()).await?
+            stage("key_exchange");
+            connect_fresh(
+                transport(),
+                addr(),
+                self.request_gate.clone(),
+                self.salt_store.clone(),
+            )
+            .await?
         };
 
+        if let Some(gate) = &self.request_gate {
+            sender.set_request_gate(gate.clone());
+        }
+        stage("get_config");
         let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
             Ok(config) => config,
             Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })) => {
-                sender = connect(transport(), addr()).await?;
+                admit()?;
+                stage("key_exchange");
+                sender = connect_fresh(
+                    transport(),
+                    addr(),
+                    self.request_gate.clone(),
+                    self.salt_store.clone(),
+                )
+                .await?;
+                stage("get_config");
                 sender.invoke(&init_connection).await?
             }
             Err(e) => return Err(e),
         };
 
-        self.update_config(remote_config).await?;
-
-        Ok(sender)
+        Ok((sender, remote_config.dc_options))
     }
 
     async fn update_config(
         &self,
-        config: tl::types::Config,
+        options: &[tl::enums::DcOption],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        for option in config
-            .dc_options
+        for option in options
             .iter()
             .map(|tl::enums::DcOption::Option(option)| option)
             .filter(|option| !option.media_only && !option.tcpo_only && option.r#static)
@@ -522,7 +651,7 @@ impl SenderPoolRunner {
 }
 
 async fn run_sender(
-    mut sender: Sender<Box<dyn transport::Transport + Send>, grammers_mtproto::mtp::Encrypted>,
+    mut sender: DcSender,
     mut rpc_rx: mpsc::UnboundedReceiver<Rpc>,
     updates: mpsc::Sender<UpdatesLike>,
     home_sender: bool,
@@ -530,10 +659,11 @@ async fn run_sender(
     let mut dropped: usize = 0;
     let mut last_update_limit_warn = Instant::now();
     let mut updates_closed = false;
+    let mut deadline = None;
 
     loop {
         tokio::select! {
-            step = sender.step() => match step {
+            step = sender.pool_step(&mut deadline) => match step {
                 Ok(all_new_updates) => {
                     if updates_closed {
                         continue;
@@ -564,6 +694,13 @@ async fn run_sender(
                     }
                 },
                 Err(err) => {
+                    // A caller can race retirement after its RPC has left
+                    // the pool but before it reaches this sender. Propagate
+                    // the observed I/O error rather than dropping its reply.
+                    rpc_rx.close();
+                    while let Ok(rpc) = rpc_rx.try_recv() {
+                        let _ = rpc.tx.send(Err(InvocationError::from(err.clone())));
+                    }
                     if home_sender {
                         let _ = updates.try_send(UpdatesLike::ConnectionClosed);
                     }
@@ -571,7 +708,7 @@ async fn run_sender(
                 },
             },
             rpc = rpc_rx.recv() => match rpc {
-                Some(rpc) => sender.enqueue_body(rpc.body, rpc.tx),
+                Some(rpc) => sender.enqueue_from_pool(rpc.body, rpc.tx),
                 None => break Ok(()),
             },
         }
@@ -610,5 +747,220 @@ impl fmt::Debug for Request {
             }
             Self::Quit => write!(f, "Quit"),
         }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use grammers_session::{SessionData, storages::MemorySession};
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    async fn local_pool() -> (SenderPool, i32, TcpListener) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut session = SessionData::default();
+        let dc = session.home_dc;
+        let option = session.dc_options.get_mut(&dc).unwrap();
+        option.ipv4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.local_addr().unwrap().port());
+        option.auth_key = Some([7; 256]);
+        let pool = SenderPool::new(Arc::new(MemorySession::from(session)), 1);
+        (pool, dc, server)
+    }
+
+    fn submit(
+        handle: &SenderPoolHandle,
+        dc_id: i32,
+    ) -> oneshot::Receiver<Result<InvokeResponse, InvocationError>> {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .0
+            .send(Request::Invoke {
+                dc_id,
+                body: vec![0; 4],
+                tx,
+            })
+            .unwrap();
+        rx
+    }
+
+    async fn accept_setup(server: &TcpListener) -> tokio::net::TcpStream {
+        let (mut peer, _) = server.accept().await.unwrap();
+        let n = peer.read_u32_le().await.unwrap() as usize;
+        assert!((64..4096).contains(&n));
+        peer.read_exact(&mut vec![0; n - 4]).await.unwrap();
+        peer
+    }
+
+    #[tokio::test]
+    async fn expired_request_in_backlog_never_starts_a_connection() {
+        let (mut pool, dc, _server) = local_pool().await;
+        let setup = pool.runner.watch_first_setup();
+        drop(submit(&pool.handle, dc));
+        pool.handle.quit();
+        timeout(LIMIT, pool.runner.run())
+            .await
+            .expect("discard the abandoned request before dialing");
+        assert_eq!(*setup.borrow(), "pending");
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn stalled_proxy_releases_the_pool_and_keeps_the_config_observer() {
+        let (mut pool, dc, listener) = local_pool().await;
+        let addr = listener.local_addr().unwrap();
+        pool.runner.connection_params.proxy_url = Some(format!("socks5://{addr}"));
+        let mut options = pool.runner.initial_home_dc_options();
+        let running = tokio::spawn(pool.runner.run());
+        let first = submit(&pool.handle, dc);
+        let (mut silent, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let mut greeting = [0; 3];
+        timeout(LIMIT, silent.read_exact(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+
+        // Do not answer the SOCKS handshake. Let other calls pile up,
+        // including one with a live receiver for a different DC.
+        for _ in 0..256 {
+            drop(submit(&pool.handle, dc));
+        }
+        let other = if dc == 2 { 3 } else { 2 };
+        let next = submit(&pool.handle, other);
+        drop(first);
+        let (mut new, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        timeout(LIMIT, new.read_exact(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        assert_eq!(
+            timeout(LIMIT, silent.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            options.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(new);
+        assert!(matches!(
+            timeout(LIMIT, next).await.unwrap().unwrap(),
+            Err(InvocationError::Io(_))
+        ));
+        pool.handle.quit();
+        timeout(LIMIT, running).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_established_socket_retires_only_after_the_last_caller_leaves() {
+        check_silent_socket(Duration::from_millis(64), Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real-time loopback, waits for the 64-second receive deadline and next check"]
+    async fn silent_socket_real_time() {
+        let start = Instant::now();
+        check_silent_socket(Duration::from_secs(64), Duration::from_secs(65)).await;
+        println!(
+            "silent primary disconnected and replacement accepted after {:?}",
+            start.elapsed()
+        );
+    }
+
+    async fn check_silent_socket(silence: Duration, live: Duration) {
+        struct Check(Duration);
+        impl crate::RequestGate for Check {
+            fn observe(&self, _: &InvocationError) {}
+            fn blocked_until(&self) -> Option<tokio::time::Instant> {
+                None
+            }
+            fn pool_watch(&self) -> crate::PoolWatch {
+                crate::PoolWatch::Running {
+                    silence: self.0,
+                    total_pause: Duration::ZERO,
+                    paused_until: None,
+                }
+            }
+        }
+        let (mut pool, dc, server) = local_pool().await;
+        let addr = ServerAddr::Tcp {
+            address: server.local_addr().unwrap(),
+        };
+        let mut sender: DcSender = Sender::connect(
+            Box::new(transport::Full::new()) as Box<dyn transport::Transport + Send>,
+            mtp::Encrypted::build().finish([7; 256]),
+            addr,
+        )
+        .await
+        .unwrap();
+        sender.set_request_gate(Arc::new(Check(silence)));
+        let (rpc_tx, rpc_rx) = mpsc::unbounded_channel();
+        let updates = pool.runner.updates_tx.clone();
+        let abort_handle = pool
+            .runner
+            .connection_pool
+            .spawn(run_sender(sender, rpc_rx, updates, true));
+        pool.runner.connections.push(ConnectionInfo {
+            dc_id: dc,
+            rpc_tx: rpc_tx.clone(),
+            abort_handle,
+        });
+        let running = tokio::spawn(pool.runner.run());
+        let client = submit(&pool.handle, dc);
+        let _silent = timeout(LIMIT, accept_setup(&server)).await.unwrap();
+        tokio::time::sleep(live).await;
+        assert!(!rpc_tx.is_closed());
+        drop(client);
+        assert!(matches!(
+            timeout(Duration::from_secs(10), pool.updates.recv())
+                .await
+                .expect("idle after caller deadline"),
+            Some(UpdatesLike::ConnectionClosed)
+        ));
+        assert!(rpc_tx.is_closed());
+        // The pool must send the next invocation to a fresh socket.
+        let next = submit(&pool.handle, dc);
+        drop(timeout(LIMIT, accept_setup(&server)).await.unwrap());
+        assert!(matches!(
+            timeout(LIMIT, next).await.unwrap().unwrap(),
+            Err(InvocationError::Io(_))
+        ));
+        pool.handle.quit();
+        timeout(LIMIT, running).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_releases_silent_initial_setup_for_next_live_request() {
+        let (pool, dc, server) = local_pool().await;
+        let running = tokio::spawn(pool.runner.run());
+        let first = submit(&pool.handle, dc);
+        let mut silent = timeout(LIMIT, accept_setup(&server)).await.unwrap();
+        // Leave the initial GetConfig unanswered. A caller-side deadline drops
+        // the first reply receiver while other requests are waiting on the pool.
+        drop(submit(&pool.handle, dc));
+        let next = submit(&pool.handle, dc);
+        drop(first);
+        let second = timeout(LIMIT, accept_setup(&server))
+            .await
+            .expect("a cancelled setup must not block the next live request");
+        assert_eq!(
+            timeout(LIMIT, silent.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        drop(second);
+        assert!(matches!(
+            timeout(LIMIT, next).await.unwrap().unwrap(),
+            Err(InvocationError::Io(_))
+        ));
+        pool.handle.quit();
+        timeout(LIMIT, running).await.unwrap().unwrap();
     }
 }

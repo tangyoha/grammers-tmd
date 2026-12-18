@@ -48,6 +48,32 @@ impl NetStream {
     }
 
     #[cfg(feature = "proxy")]
+    pub(crate) fn proxy_failure_stage(error: &std::io::Error) -> &'static str {
+        use tokio_socks::Error as Socks;
+        // Inspect the type before a ReadError clone can erase it. Do not
+        // stringify a nested error as it can include the complete proxy URL.
+        let Some(cause) = error.get_ref().and_then(|e| e.downcast_ref::<Socks>()) else {
+            return "proxy_setup";
+        };
+        match cause {
+            Socks::Io(_) => "proxy_io",
+            Socks::ProxyServerUnreachable => "proxy_unreachable",
+            Socks::PasswordAuthFailure(_)
+            | Socks::InvalidAuthValues(_)
+            | Socks::NoAcceptableAuthMethods
+            | Socks::AuthorizationRequired
+            | Socks::UnknownAuthMethod => "proxy_auth",
+            Socks::ConnectionNotAllowedByRuleset => "proxy_denied",
+            Socks::ConnectionRefused
+            | Socks::HostUnreachable
+            | Socks::NetworkUnreachable
+            | Socks::TtlExpired
+            | Socks::GeneralSocksServerFailure => "proxy_target",
+            _ => "proxy_protocol",
+        }
+    }
+
+    #[cfg(feature = "proxy")]
     async fn connect_proxy_stream(
         addr: &std::net::SocketAddr,
         proxy_url: &str,
