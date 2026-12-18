@@ -1,0 +1,3 @@
+*.rs text eol=lf
+*.tl text eol=lf
+Cargo.lock text eol=lf
