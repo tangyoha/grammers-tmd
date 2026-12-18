@@ -30,13 +30,21 @@ impl NetStream {
 
     pub(crate) async fn connect(addr: &ServerAddr) -> Result<Self, std::io::Error> {
         info!("connecting...");
-        match addr {
-            ServerAddr::Tcp { address } => Ok(NetStream::Tcp(TcpStream::connect(address).await?)),
+        let stream = match addr {
+            ServerAddr::Tcp { address } => NetStream::Tcp(TcpStream::connect(address).await?),
             #[cfg(feature = "proxy")]
             ServerAddr::Proxied { address, proxy } => {
-                Self::connect_proxy_stream(address, proxy).await
+                Self::connect_proxy_stream(address, proxy).await?
             }
+        };
+        // The initial GetFile, acknowledgements and window refills are small
+        // writes. Do not hold them behind an unrelated outstanding packet.
+        match &stream {
+            Self::Tcp(socket) => socket.set_nodelay(true)?,
+            #[cfg(feature = "proxy")]
+            Self::ProxySocks5(socket) => socket.set_nodelay(true)?,
         }
+        Ok(stream)
     }
 
     #[cfg(feature = "proxy")]
