@@ -68,6 +68,17 @@ impl<T: Transport, M: Mtp> State<T, M> {
         !self.write_ready
     }
 
+    /// Only the remainder of a partially sent frame can safely drain
+    /// through a pause. An unsent frame must wait in its entirety.
+    pub fn frame_started(&self) -> bool {
+        self.write_head != 0
+    }
+
+    /// Number of received bytes not yet consumed by the transport decoder.
+    pub fn buffered_input_len(&self) -> usize {
+        self.read_tail - self.read_head
+    }
+
     /// Buffer a request's body to be sent.
     ///
     /// If the request can fit, its assigned message identifier is returned.

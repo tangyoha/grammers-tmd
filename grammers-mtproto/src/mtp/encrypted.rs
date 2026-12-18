@@ -7,6 +7,7 @@
 // except according to those terms.
 
 use std::mem;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use grammers_crypto::{AuthKey, decrypt_data_v2, encrypt_data_v2, get_padding_data_v2};
@@ -29,6 +30,15 @@ const NUM_FUTURE_SALTS: i32 = 64;
 ///
 /// Used to prevent small fluctuations in the system clock.
 const SALT_USE_DELAY: i32 = 60;
+
+/// Optional host cache, strictly partitioned by the authorization key ID.
+/// All responses are from the normal internal get_future_salts exchange.
+/// No session IDs, sequence numbers or keys are passed to the cache.
+pub trait SaltStore: Send + Sync {
+    fn load(&self, id: [u8; 8]) -> Option<(i32, Vec<tl::types::FutureSalt>, u64)>;
+    fn save(&self, id: [u8; 8], now: i32, salts: &[tl::types::FutureSalt]) -> Option<u64>;
+    fn invalidate(&self, id: [u8; 8], revision: u64);
+}
 
 static UPDATE_IDS: [u32; 9] = [
     tl::types::UpdateShortMessage::CONSTRUCTOR_ID,
@@ -73,6 +83,9 @@ pub struct Encrypted {
 
     /// Internal request for salts which should not be propagated.
     salt_request_msg_id: Option<MsgId>,
+    salt_store: Option<Arc<dyn SaltStore>>,
+    salt_revision: Option<u64>,
+    salt_retry_after: Option<Instant>,
 
     /// The secure, random identifier for this instance.
     session_id: i64,
@@ -135,6 +148,9 @@ impl Builder {
             }],
             start_salt_time: None,
             salt_request_msg_id: None,
+            salt_store: None,
+            salt_revision: None,
+            salt_retry_after: None,
             session_id: {
                 let mut buffer = [0u8; 8];
                 getrandom::fill(&mut buffer).expect("failed to generate a secure session_id");
@@ -151,6 +167,30 @@ impl Builder {
 }
 
 impl Encrypted {
+    /// Seed only a fresh session. Use a current salt plus at least one future
+    /// entry, otherwise leave the original negotiation path untouched.
+    pub fn with_salt_store(mut self, store: Arc<dyn SaltStore>) -> Self {
+        if self.last_msg_id == 0
+            && let Some((now, mut values, revision)) = store.load(self.auth_key.key_id())
+            && (2..=NUM_FUTURE_SALTS as usize).contains(&values.len())
+        {
+            values.retain(|s| s.valid_until > now && s.valid_since < s.valid_until && s.salt != 0);
+            values.sort_by_key(|s| std::cmp::Reverse(s.valid_since));
+            while values.len() > 1
+                && values[values.len() - 2].valid_since <= now.saturating_sub(SALT_USE_DELAY)
+            {
+                values.pop();
+            }
+            if values.len() > 1 && values.last().is_some_and(|s| s.valid_since <= now) {
+                self.salts = values;
+                self.salt_revision = Some(revision);
+                self.start_salt_time = Some((now, Instant::now()));
+            }
+        }
+        self.salt_store = Some(store);
+        self
+    }
+
     /// Start building a new encrypted MTP.
     pub fn build() -> Builder {
         Builder {
@@ -244,9 +284,17 @@ impl Encrypted {
         self.salts.last().map(|s| s.salt).unwrap_or(0)
     }
 
+    fn invalidate_salts(&mut self) {
+        if let (Some(store), Some(revision)) = (&self.salt_store, self.salt_revision.take()) {
+            store.invalidate(self.auth_key.key_id(), revision);
+        }
+    }
+
     fn try_request_salts(&mut self, buffer: &mut DequeBuffer<u8>) {
-        if self.salts.len() == 1
+        if self.msg_count == 0
+            && self.salts.len() == 1
             && self.salt_request_msg_id.is_none()
+            && self.salt_retry_after.is_none_or(|t| Instant::now() >= t)
             && self.get_current_salt() != 0
         {
             // If salts are requested in a container leading to bad_msg,
@@ -450,6 +498,15 @@ impl Encrypted {
         let inner_constructor = rpc_result.inner_constructor();
         let manual_tl::RpcResult { req_msg_id, result } = rpc_result;
         let msg_id = MsgId(req_msg_id);
+
+        // future_salts is normally a standalone service message. An RPC
+        // error instead must release the internal request or push() stalls
+        // forever. Keep the current salt and let the sender see the error
+        // (including a possible FLOOD_WAIT) before serializing again.
+        if self.salt_request_msg_id == Some(msg_id) {
+            self.salt_request_msg_id = None;
+            self.salt_retry_after = Some(Instant::now() + std::time::Duration::from_secs(60));
+        }
 
         // Any error during a RPC result will be given to the user,
         // which means this method itself is doing its job `Ok`.
@@ -681,6 +738,13 @@ impl Encrypted {
         let bad_msg = match bad_msg {
             tl::enums::BadMsgNotification::Notification(x) => x,
             tl::enums::BadMsgNotification::BadServerSalt(x) => {
+                // A batch sent before the first correction can yield several
+                // identical bad-salt replies. Do not discard a new schedule
+                // or restart an in-flight refresh on each late reply.
+                if x.new_server_salt != 0 && x.new_server_salt == self.get_current_salt() {
+                    return Ok(());
+                }
+                self.invalidate_salts();
                 self.salts.clear();
                 self.salts.push(tl::types::FutureSalt {
                     valid_since: 0,
@@ -688,6 +752,8 @@ impl Encrypted {
                     salt: x.new_server_salt,
                 });
                 self.salt_request_msg_id = None;
+                self.salt_retry_after = None;
+                self.start_salt_time = None;
 
                 info!("got bad salt; salts have been reset down to a single one");
                 return Ok(());
@@ -913,11 +979,36 @@ impl Encrypted {
                     msg_id: MsgId(salts.req_msg_id),
                     body: message.body,
                 }));
+            // Never overwrite an active schedule from a delayed, cancelled
+            // or application-owned request.
+            return Ok(());
         }
 
+        if !(1..=NUM_FUTURE_SALTS as usize).contains(&salts.salts.0.len())
+            || salts
+                .salts
+                .0
+                .iter()
+                .any(|s| s.salt == 0 || s.valid_since >= s.valid_until)
+            || !salts
+                .salts
+                .0
+                .iter()
+                .any(|s| s.valid_since <= salts.now && salts.now < s.valid_until)
+        {
+            self.salt_retry_after = Some(Instant::now() + std::time::Duration::from_secs(60));
+            return Ok(());
+        }
+        if let Some(store) = &self.salt_store {
+            self.salt_revision = store.save(self.auth_key.key_id(), salts.now, &salts.salts.0);
+        }
         self.start_salt_time = Some((salts.now, Instant::now()));
         self.salts = salts.salts.0;
-        self.salts.sort_by_key(|salt| -salt.valid_since);
+        self.salts.retain(|s| s.valid_until > salts.now);
+        self.salts
+            .sort_by_key(|salt| std::cmp::Reverse(salt.valid_since));
+        self.salt_retry_after =
+            (self.salts.len() == 1).then(|| Instant::now() + std::time::Duration::from_secs(60));
         info!("got {} future salts", self.salts.len());
 
         Ok(())
@@ -1028,6 +1119,21 @@ impl Encrypted {
         let new_session = tl::enums::NewSession::from_bytes(&message.body)?;
         match new_session {
             tl::enums::NewSession::Created(x) => {
+                if self.salts.len() > 1 && self.salt_store.is_some() {
+                    if let Some((start, at)) = self.start_salt_time
+                        && let Some(index) = self.salts.iter().position(|s| {
+                            let now = start.saturating_add(
+                                i32::try_from(at.elapsed().as_secs()).unwrap_or(i32::MAX),
+                            );
+                            s.salt == x.server_salt && s.valid_since <= now && s.valid_until > now
+                        })
+                    {
+                        self.salts.truncate(index + 1);
+                        return Ok(());
+                    }
+                    self.invalidate_salts();
+                }
+                self.start_salt_time = None;
                 self.salts.clear();
                 self.salts.push(tl::types::FutureSalt {
                     valid_since: 0,
@@ -1235,13 +1341,30 @@ impl Mtp for Encrypted {
 
         // Check to see if the next salt can be used already. If it can, drop the current one and,
         // if the next salt is the last one, fetch more.
-        if let Some((start_secs, start_instant)) = self.start_salt_time
-            && self.salts.len() > 1
-        {
-            let salt = &self.salts[self.salts.len() - 2];
-            let now = start_secs + start_instant.elapsed().as_secs() as i32;
-            if now >= salt.valid_since + SALT_USE_DELAY {
+        if let Some((start_secs, start_instant)) = self.start_salt_time {
+            let now = start_secs.saturating_add(
+                i32::try_from(start_instant.elapsed().as_secs()).unwrap_or(i32::MAX),
+            );
+            // A long suspension can span several salting periods. Never
+            // apply the skew allowance past an advertised expiration.
+            while self.salts.len() > 1 {
+                let next = &self.salts[self.salts.len() - 2];
+                let current = self.salts.last().unwrap();
+                if current.valid_until > now
+                    && now < next.valid_since.saturating_add(SALT_USE_DELAY)
+                {
+                    break;
+                }
                 self.salts.pop();
+            }
+            if self
+                .salts
+                .last()
+                .is_some_and(|s| s.valid_until <= now || s.valid_since > now)
+            {
+                self.salts.clear();
+                self.start_salt_time = None;
+                self.salt_request_msg_id = None;
             }
         }
 
@@ -1352,6 +1475,200 @@ mod tests {
 
     fn auth_key() -> [u8; 256] {
         [0; 256]
+    }
+
+    #[derive(Default)]
+    struct TestSalts {
+        invalidated: std::sync::atomic::AtomicBool,
+        saved: std::sync::atomic::AtomicBool,
+    }
+
+    fn schedule() -> Vec<tl::types::FutureSalt> {
+        [0, 100, 200, 300]
+            .into_iter()
+            .map(|start| tl::types::FutureSalt {
+                valid_since: start,
+                valid_until: start + 100,
+                salt: i64::from(start + 1),
+            })
+            .collect()
+    }
+
+    impl SaltStore for TestSalts {
+        fn load(&self, _: [u8; 8]) -> Option<(i32, Vec<tl::types::FutureSalt>, u64)> {
+            Some((5, schedule(), 1))
+        }
+        fn save(&self, _: [u8; 8], _: i32, _: &[tl::types::FutureSalt]) -> Option<u64> {
+            self.saved.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(2)
+        }
+        fn invalidate(&self, _: [u8; 8], _: u64) {
+            self.invalidated
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn incoming(body: Vec<u8>) -> manual_tl::Message {
+        manual_tl::Message {
+            msg_id: 41,
+            seq_no: 1,
+            body,
+        }
+    }
+
+    #[test]
+    fn cached_salts_do_not_copy_session_state_and_inconsistent_salts_are_evicted() {
+        let store = Arc::new(TestSalts::default());
+        let new = || {
+            Encrypted::build()
+                .finish(auth_key())
+                .with_salt_store(store.clone())
+        };
+        let session = |salt| {
+            incoming(
+                tl::enums::NewSession::Created(tl::types::NewSessionCreated {
+                    first_msg_id: 1,
+                    unique_id: 2,
+                    server_salt: salt,
+                })
+                .to_bytes(),
+            )
+        };
+        let mut a = new();
+        let b = new();
+        assert_ne!(a.session_id, b.session_id);
+        assert_eq!(a.get_current_salt(), 1);
+        a.handle_new_session_created(session(1)).unwrap();
+        assert_eq!(a.salts.len(), 4);
+        assert!(
+            a.push(&mut DequeBuffer::with_capacity(0, 0), REQUEST)
+                .is_some()
+        );
+        assert_eq!(b.sequence, 0);
+        a.handle_new_session_created(session(123)).unwrap();
+        assert_eq!(a.get_current_salt(), 123);
+        assert_eq!(a.salts.len(), 1);
+        assert!(store.invalidated.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn suspended_session_skips_expired_salts_without_waiting_for_the_skew_margin() {
+        let mut mtp = Encrypted::build()
+            .finish(auth_key())
+            .with_salt_store(Arc::new(TestSalts::default()));
+        mtp.start_salt_time = Some((201, Instant::now()));
+        assert!(
+            mtp.push(&mut DequeBuffer::with_capacity(0, 0), REQUEST)
+                .is_some()
+        );
+        assert_eq!(mtp.get_current_salt(), 201);
+        let mut expired = Encrypted::build()
+            .finish(auth_key())
+            .with_salt_store(Arc::new(TestSalts::default()));
+        expired.start_salt_time = Some((401, Instant::now()));
+        assert!(
+            expired
+                .push(&mut DequeBuffer::with_capacity(0, 0), REQUEST)
+                .is_some()
+        );
+        assert_eq!(expired.get_current_salt(), 0);
+    }
+
+    #[test]
+    fn only_a_valid_reply_to_the_pending_request_updates_both_schedules() {
+        let store = Arc::new(TestSalts::default());
+        let mut mtp = Encrypted::build()
+            .finish(auth_key())
+            .with_salt_store(store.clone());
+        let reply = |id| {
+            incoming(
+                tl::enums::FutureSalts::Salts(tl::types::FutureSalts {
+                    req_msg_id: id,
+                    now: 250,
+                    salts: tl::RawVec(schedule()),
+                })
+                .to_bytes(),
+            )
+        };
+        mtp.salt_request_msg_id = Some(MsgId(10));
+        mtp.handle_future_salts(reply(9)).unwrap();
+        assert_eq!(mtp.salt_request_msg_id, Some(MsgId(10)));
+        assert_eq!(mtp.get_current_salt(), 1);
+        assert!(!store.saved.load(std::sync::atomic::Ordering::Relaxed));
+        mtp.handle_future_salts(reply(10)).unwrap();
+        assert!(mtp.salt_request_msg_id.is_none());
+        assert_eq!(mtp.get_current_salt(), 201);
+        assert!(store.saved.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn duplicate_corrections_preserve_a_pending_refresh_and_never_evict_an_unseen_revision() {
+        let store = Arc::new(TestSalts::default());
+        let mut mtp = Encrypted::build().finish(auth_key());
+        mtp.salt_store = Some(store.clone());
+        let correction = || {
+            incoming(
+                tl::enums::BadMsgNotification::BadServerSalt(tl::types::BadServerSalt {
+                    bad_msg_id: 80,
+                    bad_msg_seqno: 1,
+                    error_code: 48,
+                    new_server_salt: 23,
+                })
+                .to_bytes(),
+            )
+        };
+        mtp.handle_bad_notification(correction()).unwrap();
+        assert_eq!(mtp.get_current_salt(), 23);
+        assert!(
+            mtp.push(&mut DequeBuffer::with_capacity(0, 0), REQUEST)
+                .is_none()
+        );
+        let pending = mtp.salt_request_msg_id.unwrap();
+        mtp.handle_bad_notification(correction()).unwrap();
+        assert_eq!(mtp.salt_request_msg_id, Some(pending));
+        assert!(!store.invalidated.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn never_pack_the_salt_refresh_inside_an_application_container() {
+        let mut mtp = Encrypted::build().finish(auth_key());
+        let mut buffer = DequeBuffer::with_capacity(0, 0);
+        assert!(mtp.push(&mut buffer, REQUEST).is_some());
+        mtp.salts[0].salt = 45;
+        mtp.try_request_salts(&mut buffer);
+        assert!(mtp.salt_request_msg_id.is_none());
+        mtp.finalize_plain(&mut buffer);
+        let mut fresh = DequeBuffer::with_capacity(0, 0);
+        assert!(mtp.push(&mut fresh, REQUEST).is_none());
+        assert!(mtp.salt_request_msg_id.is_some());
+    }
+
+    #[test]
+    fn service_rpc_error_preserves_the_error_and_does_not_stall_the_next_send() {
+        let mut mtp = Encrypted::build().first_salt(4).finish(auth_key());
+        let mut buffer = DequeBuffer::with_capacity(0, 0);
+        assert!(mtp.push(&mut buffer, REQUEST).is_none());
+        mtp.finalize_plain(&mut buffer);
+        let id = mtp.salt_request_msg_id.unwrap();
+        let mut body = manual_tl::RpcResult::CONSTRUCTOR_ID.to_le_bytes().to_vec();
+        body.extend(id.0.to_le_bytes());
+        body.extend(
+            tl::enums::RpcError::Error(tl::types::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_12".to_owned(),
+            })
+            .to_bytes(),
+        );
+        mtp.handle_rpc_result(incoming(body)).unwrap();
+        assert!(
+            matches!(mtp.deserialization.last(), Some(Deserialization::RpcError(e)) if e.error.error_code == 420)
+        );
+        assert!(mtp.salt_request_msg_id.is_none());
+        assert!(
+            mtp.push(&mut DequeBuffer::with_capacity(0, 0), REQUEST)
+                .is_some()
+        );
+        assert!(mtp.salt_request_msg_id.is_none());
     }
 
     fn ensure_buffer_is_message(buffer: &[u8], body: &[u8], seq_no: u8) {

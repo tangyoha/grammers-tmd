@@ -23,7 +23,7 @@ use std::fmt;
 
 pub use encrypted::{
     ENCRYPTED_PACKET_HEADER_LEN, Encrypted, MAX_TRANSPORT_HEADER_LEN, MESSAGE_CONTAINER_HEADER_LEN,
-    PLAIN_PACKET_HEADER_LEN,
+    PLAIN_PACKET_HEADER_LEN, SaltStore,
 };
 use grammers_crypto as crypto;
 use grammers_tl_types as tl;
