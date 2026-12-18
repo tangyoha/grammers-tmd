@@ -89,23 +89,19 @@ impl NetStream {
         let proxy = url::Url::parse(proxy_url)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
         let scheme = proxy.scheme();
-        let host = proxy.host().ok_or(io::Error::new(
-            ErrorKind::NotFound,
-            format!("proxy host is missing from url: {}", proxy_url),
-        ))?;
-        let port = proxy.port().ok_or(io::Error::new(
-            ErrorKind::NotFound,
-            format!("proxy port is missing from url: {}", proxy_url),
-        ))?;
+        // The URL can contain a username and password. Never include it in errors.
+        let host = proxy
+            .host()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy host"))?;
+        let port = proxy
+            .port()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy port"))?;
         let username = proxy.username();
         let password = proxy.password().unwrap_or("");
         let socks_addr = match host {
             Host::Domain(domain) => {
                 let resolver = Resolver::builder_tokio().unwrap().build().unwrap();
-                let response = resolver
-                    .lookup_ip(domain)
-                    .await
-                    .map_err(|err| io::Error::new(ErrorKind::Other, err))?;
+                let response = resolver.lookup_ip(domain).await.map_err(io::Error::other)?;
                 let socks_ip_addr = response.iter().next().ok_or(io::Error::new(
                     ErrorKind::NotFound,
                     format!("proxy host did not return any ip address: {}", domain),
@@ -147,5 +143,19 @@ impl NetStream {
             #[cfg(feature = "proxy")]
             Self::ProxySocks5(stream) => stream.shutdown().await,
         }
+    }
+}
+
+#[cfg(all(test, feature = "proxy"))]
+#[tokio::test]
+async fn invalid_proxy_errors_never_include_credentials() {
+    let addr = "127.0.0.1:443".parse().unwrap();
+    for url in ["socks5://user:secret@127.0.0.1", "socks5:///user:secret"] {
+        let Err(err) = NetStream::connect_proxy_stream(&addr, url).await else {
+            panic!("unexpected connection");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!format!("{err:?}").contains("secret"));
+        assert_eq!(NetStream::proxy_failure_stage(&err), "proxy_setup");
     }
 }

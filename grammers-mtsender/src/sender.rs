@@ -817,6 +817,74 @@ impl<T: Transport> Sender<T, mtp::Encrypted> {
     }
 }
 
+/// Helper function to [`Sender::connect`] a plain transport and [`generate_auth_key`] on it.
+pub async fn connect<T: Transport>(
+    transport: T,
+    addr: ServerAddr,
+) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
+    connect_fresh(transport, addr, None, None).await
+}
+
+pub(crate) async fn connect_fresh<T: Transport>(
+    transport: T,
+    addr: ServerAddr,
+    gate: Option<Arc<dyn RequestGate>>,
+    salts: Option<Arc<dyn mtp::SaltStore>>,
+) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
+    let mut sender = Sender::connect(transport, mtp::Plain::new(), addr).await?;
+    // Transport errors during DH must reach the same gate as encrypted RPCs.
+    if let Some(gate) = gate {
+        sender.set_request_gate(gate);
+    }
+    let mut sender = generate_auth_key(sender).await?;
+    if let Some(store) = salts {
+        sender.state.mtp = sender.state.mtp.with_salt_store(store);
+    }
+    Ok(sender)
+}
+
+/// Uses the input plain sender to carry the Authorization Key generation process,
+/// and returns an encrypted sender reusing the same connection, transport and buffers.
+pub async fn generate_auth_key<T: Transport>(
+    mut sender: Sender<T, mtp::Plain>,
+) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
+    info!("generating new authorization key...");
+    let (request, data) = authentication::step1()?;
+    debug!("gen auth key: sending step 1");
+    let response = sender.invoke(&request).await?;
+    debug!("gen auth key: starting step 2");
+    let (request, data) = authentication::step2(data, response)?;
+    debug!("gen auth key: sending step 2");
+    let response = sender.invoke(&request).await?;
+    debug!("gen auth key: starting step 3");
+    let (request, data) = authentication::step3(data, response)?;
+    debug!("gen auth key: sending step 3");
+    let response = sender.invoke(&request).await?;
+    debug!("gen auth key: completing generation");
+    let auth = authentication::create_key(data, response)?;
+    info!("authorization key generated successfully");
+
+    Ok(Sender {
+        stream: sender.stream,
+        addr: sender.addr,
+        state: sender.state.into_encrypted(auth),
+        requests: sender.requests,
+        next_ping: Instant::now() + PING_DELAY,
+        gate: sender.gate,
+        pace_files: sender.pace_files,
+        last_input: None,
+    })
+}
+
+/// Helper function to [`Sender::connect`] an encrypted transport with a previous Authorization Key.
+pub async fn connect_with_auth<T: Transport>(
+    transport: T,
+    addr: ServerAddr,
+    auth_key: [u8; 256],
+) -> Result<Sender<T, mtp::Encrypted>, io::Error> {
+    Sender::connect(transport, mtp::Encrypted::build().finish(auth_key), addr).await
+}
+
 #[cfg(test)]
 mod pool_tests;
 
@@ -1125,72 +1193,4 @@ mod gate_tests {
         });
         assert_eq!(*events.0.lock().unwrap(), [(420, Some(9))]);
     }
-}
-
-/// Helper function to [`Sender::connect`] a plain transport and [`generate_auth_key`] on it.
-pub async fn connect<T: Transport>(
-    transport: T,
-    addr: ServerAddr,
-) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    connect_fresh(transport, addr, None, None).await
-}
-
-pub(crate) async fn connect_fresh<T: Transport>(
-    transport: T,
-    addr: ServerAddr,
-    gate: Option<Arc<dyn RequestGate>>,
-    salts: Option<Arc<dyn mtp::SaltStore>>,
-) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    let mut sender = Sender::connect(transport, mtp::Plain::new(), addr).await?;
-    // Transport errors during DH must reach the same gate as encrypted RPCs.
-    if let Some(gate) = gate {
-        sender.set_request_gate(gate);
-    }
-    let mut sender = generate_auth_key(sender).await?;
-    if let Some(store) = salts {
-        sender.state.mtp = sender.state.mtp.with_salt_store(store);
-    }
-    Ok(sender)
-}
-
-/// Uses the input plain sender to carry the Authorization Key generation process,
-/// and returns an encrypted sender reusing the same connection, transport and buffers.
-pub async fn generate_auth_key<T: Transport>(
-    mut sender: Sender<T, mtp::Plain>,
-) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
-    info!("generating new authorization key...");
-    let (request, data) = authentication::step1()?;
-    debug!("gen auth key: sending step 1");
-    let response = sender.invoke(&request).await?;
-    debug!("gen auth key: starting step 2");
-    let (request, data) = authentication::step2(data, response)?;
-    debug!("gen auth key: sending step 2");
-    let response = sender.invoke(&request).await?;
-    debug!("gen auth key: starting step 3");
-    let (request, data) = authentication::step3(data, response)?;
-    debug!("gen auth key: sending step 3");
-    let response = sender.invoke(&request).await?;
-    debug!("gen auth key: completing generation");
-    let auth = authentication::create_key(data, response)?;
-    info!("authorization key generated successfully");
-
-    Ok(Sender {
-        stream: sender.stream,
-        addr: sender.addr,
-        state: sender.state.into_encrypted(auth),
-        requests: sender.requests,
-        next_ping: Instant::now() + PING_DELAY,
-        gate: sender.gate,
-        pace_files: sender.pace_files,
-        last_input: None,
-    })
-}
-
-/// Helper function to [`Sender::connect`] an encrypted transport with a previous Authorization Key.
-pub async fn connect_with_auth<T: Transport>(
-    transport: T,
-    addr: ServerAddr,
-    auth_key: [u8; 256],
-) -> Result<Sender<T, mtp::Encrypted>, io::Error> {
-    Sender::connect(transport, mtp::Encrypted::build().finish(auth_key), addr).await
 }
