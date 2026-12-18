@@ -89,6 +89,12 @@ impl NetStream {
         let proxy = url::Url::parse(proxy_url)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
         // The URL can contain a username and password. Never include it in errors.
+        if proxy.scheme() != "socks5" {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "unsupported proxy scheme",
+            ));
+        }
         let host = proxy
             .host()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy host"))?;
@@ -97,12 +103,6 @@ impl NetStream {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy port"))?;
         let username = proxy.username();
         let password = proxy.password().unwrap_or("");
-        if proxy.scheme() != "socks5" {
-            return Err(io::Error::new(
-                ErrorKind::ConnectionAborted,
-                "unsupported proxy scheme",
-            ));
-        }
         if username.is_empty() && !password.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -116,10 +116,9 @@ impl NetStream {
                     .build()
                     .map_err(io::Error::other)?;
                 let response = resolver.lookup_ip(domain).await.map_err(io::Error::other)?;
-                let socks_ip_addr = response.iter().next().ok_or(io::Error::new(
-                    ErrorKind::NotFound,
-                    format!("proxy host did not return any ip address: {}", domain),
-                ))?;
+                let socks_ip_addr = response.iter().next().ok_or_else(|| {
+                    io::Error::new(ErrorKind::NotFound, "proxy host has no IP address")
+                })?;
                 SocketAddr::new(socks_ip_addr, port)
             }
             Host::Ipv4(v4) => SocketAddr::new(IpAddr::from(v4), port),
@@ -156,6 +155,7 @@ async fn invalid_proxy_errors_never_include_credentials() {
         ("socks5:///user:secret", NotFound),
         ("socks5://user:secret@[", InvalidData),
         ("http://user:secret@127.0.0.1:1080", ConnectionAborted),
+        ("http://user:secret@127.0.0.1", ConnectionAborted),
         ("socks5://:secret@127.0.0.1:0", InvalidData),
     ] {
         let Err(err) = NetStream::connect_proxy_stream(&addr, url).await else {

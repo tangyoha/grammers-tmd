@@ -763,7 +763,6 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                 RequestState::Sent(pair)
                     if pair.msg_id == bad_msg.msg_id || pair.container_msg_id == bad_msg.msg_id =>
                 {
-                    // TODO add a test to make sure we resend the request
                     if bad_msg.retryable() {
                         info!(
                             request = ?pair.msg_id,
@@ -771,7 +770,6 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                             bad_msg.description(),
                         );
 
-                        // TODO check if actually retryable first!
                         self.requests[i].state = RequestState::NotSerialized;
                     } else {
                         if bad_msg.fatal() {
@@ -787,7 +785,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                                 bad_msg.description(),
                             );
                         }
-                        let req = self.requests.swap_remove(i);
+                        let req = self.requests.remove(i);
                         drop(req.result.send(Err(InvocationError::Dropped(
                             "response was non-retryable bad msg",
                         ))));
@@ -832,7 +830,9 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                     panic!("got response {msg_id:?} for unsent request {pair:?}");
                 }
                 RequestState::Sent(pair) if pair.msg_id == msg_id => {
-                    return Some(self.requests.swap_remove(i));
+                    // A later request can still be waiting for its first frame.
+                    // Moving the tail here would let it pass an earlier RPC.
+                    return Some(self.requests.remove(i));
                 }
                 _ => {}
             }
@@ -1019,6 +1019,49 @@ mod gate_tests {
         .unwrap();
         assert!(result.is_err());
         assert_eq!(*events.0.lock().unwrap(), [(429, None)]);
+    }
+
+    #[tokio::test]
+    async fn completing_or_correcting_a_paced_frame_preserves_unsent_order() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for status in [None, Some(18), Some(48)] {
+            let addr = ServerAddr::Tcp {
+                address: server.local_addr().unwrap(),
+            };
+            let mut sender =
+                Sender::connect(Full::new(), mtp::Encrypted::build().finish([7; 256]), addr)
+                    .await
+                    .unwrap();
+            let _peer = server.accept().await.unwrap();
+            sender.pace_files = true;
+            for marker in 1..=3 {
+                sender.enqueue_file_body(vec![marker; 8], oneshot::channel().0);
+            }
+            sender.try_fill_write();
+            let len = sender.state.io_buffers().1.len();
+            sender.on_net_write(len);
+            let RequestState::Sent(pair) = &sender.requests[0].state else {
+                panic!("unsent")
+            };
+            let msg_id = pair.msg_id;
+            if let Some(code) = status {
+                sender.process_bad_message(mtp::BadMessage { msg_id, code });
+            } else {
+                sender.pop_request(msg_id).unwrap();
+            }
+            sender.try_fill_write();
+            let expected = if status == Some(48) { 1 } else { 2 };
+            assert_eq!(sender.requests[0].body[0], expected);
+            assert!(matches!(
+                sender.requests[0].state,
+                RequestState::Serialized(_)
+            ));
+            assert!(
+                sender.requests[1..]
+                    .iter()
+                    .all(|r| matches!(r.state, RequestState::NotSerialized))
+            );
+        }
     }
 
     #[tokio::test]

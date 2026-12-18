@@ -494,7 +494,7 @@ impl SenderPoolRunner {
                 .request_gate
                 .as_ref()
                 .and_then(|g| g.blocked_until())
-                .is_some()
+                .is_some_and(|until| until > tokio::time::Instant::now())
             {
                 Err(InvocationError::Dropped("connection paused"))
             } else {
@@ -787,6 +787,31 @@ mod cancellation_tests {
         assert!((64..4096).contains(&n));
         peer.read_exact(&mut vec![0; n - 4]).await.unwrap();
         peer
+    }
+
+    #[tokio::test]
+    async fn expired_gate_deadline_allows_a_fresh_setup() {
+        struct Expired(tokio::time::Instant);
+        impl crate::RequestGate for Expired {
+            fn blocked_until(&self) -> Option<tokio::time::Instant> {
+                Some(self.0)
+            }
+            fn observe(&self, _: &InvocationError) {}
+        }
+        let (mut pool, dc, server) = local_pool().await;
+        let setup = pool.runner.watch_first_setup();
+        pool.runner
+            .set_request_gate(Arc::new(Expired(tokio::time::Instant::now())));
+        let reply = submit(&pool.handle, dc);
+        pool.handle.quit();
+        let disconnect = async {
+            let _socket = accept_setup(&server).await;
+        };
+        timeout(LIMIT, async { tokio::join!(pool.runner.run(), disconnect) })
+            .await
+            .unwrap();
+        assert!(matches!(reply.await.unwrap(), Err(InvocationError::Io(_))));
+        assert_eq!(*setup.borrow(), "get_config");
     }
 
     #[tokio::test]
