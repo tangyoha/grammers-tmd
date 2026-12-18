@@ -121,11 +121,17 @@ impl NetStream {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing proxy host"))?;
         // Url normalizes an explicit :80 away for HTTP. Check the original
         // authority first, so an omitted port cannot select a different route.
-        if !proxy_url
-            .rsplit('@')
-            .next()
-            .and_then(|s| s.rsplit_once(':'))
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        let authority = proxy_url
+            .split_once("://")
+            .map(|(_, a)| a)
+            .unwrap_or_default();
+        if authority.contains(['/', '?', '#', '\\'])
+            || authority.matches('@').count() > 1
+            || !authority
+                .rsplit('@')
+                .next()
+                .and_then(|s| s.rsplit_once(':'))
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
         {
             return Err(io::Error::new(ErrorKind::NotFound, "missing proxy port"));
         }
@@ -214,6 +220,7 @@ async fn invalid_proxy_errors_never_include_credentials() {
     let addr = "127.0.0.1:443".parse().unwrap();
     for (url, kind) in [
         ("socks5://user:secret@127.0.0.1", NotFound),
+        ("http://user:secret@127.0.0.1/?x=:80", NotFound),
         ("socks5:///user:secret", NotFound),
         ("socks5://user:secret@[", InvalidData),
         ("https://user:secret@127.0.0.1:1080", ConnectionAborted),

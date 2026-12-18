@@ -437,8 +437,32 @@ impl Client {
         password_token: PasswordToken,
         password: impl AsRef<[u8]>,
     ) -> Result<User, SignInError> {
+        match self.submit_password(password_token, password).await {
+            Ok(tl::enums::auth::Authorization::Authorization(x)) => {
+                self.complete_login(x).await.map_err(SignInError::Other)
+            }
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                Err(SignInError::SignUpRequired)
+            }
+            Err(err) if err.is("PASSWORD_HASH_INVALID") => Err(SignInError::InvalidPassword(
+                self.get_password_information()
+                    .await
+                    .map_err(SignInError::Other)?,
+            )),
+            Err(error) => Err(SignInError::Other(error)),
+        }
+    }
+
+    /// Submit a single proof without caching peers or requesting a second
+    /// challenge. The raw authorization lets interactive login owners verify
+    /// the new identity and decide whether to commit it to their profile.
+    pub async fn submit_password(
+        &self,
+        password_token: PasswordToken,
+        password: impl AsRef<[u8]>,
+    ) -> Result<tl::enums::auth::Authorization, InvocationError> {
         let password_info = password_token.password;
-        let invalid = || SignInError::Other(InvocationError::Dropped("invalid SRP challenge"));
+        let invalid = || InvocationError::Dropped("invalid SRP challenge");
         let Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
             algo,
         )) = &password_info.current_algo
@@ -468,20 +492,7 @@ impl Client {
             }),
         };
 
-        match self.invoke(&check_password).await {
-            Ok(tl::enums::auth::Authorization::Authorization(x)) => {
-                self.complete_login(x).await.map_err(SignInError::Other)
-            }
-            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
-                Err(SignInError::SignUpRequired)
-            }
-            Err(err) if err.is("PASSWORD_HASH_INVALID") => Err(SignInError::InvalidPassword(
-                self.get_password_information()
-                    .await
-                    .map_err(SignInError::Other)?,
-            )),
-            Err(error) => Err(SignInError::Other(error)),
-        }
+        self.invoke(&check_password).await
     }
 
     /// Signs out of the account authorized by this client's session.
