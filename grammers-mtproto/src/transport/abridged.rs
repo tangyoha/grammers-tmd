@@ -53,6 +53,7 @@ impl Transport for Abridged {
         assert_eq!(len % 4, 0);
 
         let len = len / 4;
+        assert!(len < 1 << 24, "abridged frame exceeds 24-bit word count");
         if len < 127 {
             buffer.extend_front(&[len as u8]);
         } else {
@@ -84,14 +85,14 @@ impl Transport for Abridged {
 
             header_len = 4;
             let words = (u32::from_le_bytes(buffer[0..4].try_into().unwrap()) >> 8) as i32;
-            if words < 127 || words > 4 * 1024 * 1024 {
+            if !(127..=4 * 1024 * 1024).contains(&words) {
                 return Err(Error::BadLen { got: words });
             }
             words
         };
 
-        let len = len * 4;
-        if (buffer.len() as i32) < header_len + len {
+        let len = len as usize * 4;
+        if buffer.len() < header_len + len {
             return Err(Error::MissingBytes);
         }
 
@@ -104,11 +105,10 @@ impl Transport for Abridged {
             }
         }
 
-        let header_len = header_len as usize;
-        let len = len as usize;
-
+        // A zero short control frame is a NOP. Consumers skip it while
+        // consuming the complete frame to preserve stream cipher alignment.
         Ok(UnpackedOffset {
-            data_range: header_len..header_len + len,
+            data_range: header_len..header_len + if len < 12 { 0 } else { len },
             next_offset: header_len + len,
         })
     }
@@ -229,7 +229,9 @@ mod tests {
             packet[1..5].copy_from_slice(&code.to_le_bytes());
             let result = t.unpack(&mut packet);
             if code == 0 {
-                assert!(result.is_ok());
+                let parsed = result.unwrap();
+                assert!(parsed.data_range.is_empty());
+                assert_eq!(parsed.next_offset, 9);
             } else {
                 assert_eq!(
                     result,

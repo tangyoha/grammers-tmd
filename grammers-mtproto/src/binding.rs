@@ -41,6 +41,12 @@ fn binding_ige(key: &AuthKey, msg: &[u8]) -> ([u8; 32], [u8; 32]) {
     (key, iv)
 }
 
+#[derive(Debug, PartialEq)]
+pub enum BindingError {
+    Parameters,
+    Entropy,
+}
+
 /// Build a new binding after allocating an ID on the temporary session.
 pub fn prepare(
     permanent: &AuthKey,
@@ -48,9 +54,17 @@ pub fn prepare(
     session_id: i64,
     msg_id: i64,
     expires_at: i32,
-) -> Result<Binding, getrandom::Error> {
+) -> Result<Binding, BindingError> {
+    if session_id == 0
+        || msg_id <= 0
+        || msg_id & 3 != 0
+        || expires_at <= 0
+        || permanent.key_id() == temporary.key_id()
+    {
+        return Err(BindingError::Parameters);
+    }
     let mut random = [0; 40];
-    getrandom::fill(&mut random)?;
+    getrandom::fill(&mut random).map_err(|_| BindingError::Entropy)?;
     let nonce = i64::from_le_bytes(random[..8].try_into().unwrap());
     let perm_auth_key_id = i64::from_le_bytes(permanent.key_id());
     let data = tl::enums::BindAuthKeyInner::Inner(tl::types::BindAuthKeyInner {
@@ -94,6 +108,13 @@ mod tests {
     fn outer_and_inner_identifiers_are_the_same() {
         let perm = AuthKey::from_bytes([1; 256]);
         let temp = AuthKey::from_bytes([2; 256]);
+        for (s, id, expiry) in [(0, 4, 1), (1, 0, 1), (1, 5, 1), (1, 4, 0)] {
+            assert_eq!(
+                prepare(&perm, &temp, s, id, expiry).err(),
+                Some(BindingError::Parameters)
+            );
+        }
+        assert!(prepare(&perm, &perm, 1, 4, 1).is_err());
         let bound = prepare(&perm, &temp, 98765, 123456, 1900000000).unwrap();
         let repeated = prepare(&perm, &temp, 98765, 123460, 1900000000).unwrap();
         assert_ne!(repeated.request.nonce, bound.request.nonce);

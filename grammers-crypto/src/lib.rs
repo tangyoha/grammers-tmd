@@ -23,7 +23,7 @@ pub mod two_factor_auth;
 use std::fmt;
 
 pub use auth_key::AuthKey;
-pub use factorize::factorize;
+pub use factorize::{factorize, try_factorize};
 use glass_pumpkin::safe_prime;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;

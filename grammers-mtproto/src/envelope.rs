@@ -123,7 +123,7 @@ impl Session {
         Ok(frame)
     }
     pub fn open<'a>(&self, key: &AuthKey, frame: &'a mut [u8]) -> Result<Message<'a>, Fault> {
-        if frame.len() < 24 + 48 || frame.len() > 16 << 20 {
+        if frame.len() < 24 + 48 || frame.len() > 16 << 20 || (frame.len() - 24) % 16 != 0 {
             return Err(Fault::Length);
         }
         let plain = decrypt_data_v2(frame, key).map_err(|_| Fault::Integrity)?;

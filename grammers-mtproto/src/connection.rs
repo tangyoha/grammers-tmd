@@ -194,6 +194,10 @@ impl<T: Transport, M: Mtp> State<T, M> {
                 .unpack(&mut self.read_buffer[self.read_head..self.read_tail])
             {
                 Ok(offset) => {
+                    if offset.data_range.is_empty() && offset.next_offset > 0 {
+                        self.read_head += offset.next_offset;
+                        return Some(Ok(Vec::new()));
+                    }
                     debug!("deserializing valid transport packet...");
                     let result = self
                         .mtp

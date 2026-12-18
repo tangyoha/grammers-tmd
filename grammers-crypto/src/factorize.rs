@@ -42,6 +42,14 @@ fn modpow(mut n: u128, mut e: u128, m: u128) -> u128 {
 /// Richard Brent: <https://maths-people.anu.edu.au/~brent/pd/rpb051i.pdf>
 #[allow(clippy::many_single_char_names)]
 pub fn factorize(pq: u64) -> (u64, u64) {
+    try_factorize(pq).expect("invalid MTProto challenge")
+}
+
+/// Fail closed on malformed or computationally expensive handshake input.
+pub fn try_factorize(pq: u64) -> Option<(u64, u64)> {
+    if pq < 13 {
+        return None;
+    }
     const ATTEMPTS: [u64; 5] = [43, 47, 53, 59, 61];
     for attempt in ATTEMPTS {
         // > Note that this algorithm may not find the factors and will return failure for composite n.
@@ -51,10 +59,10 @@ pub fn factorize(pq: u64) -> (u64, u64) {
         let c = attempt * (pq / 103);
         let (p, q) = factorize_with_param(pq, c);
         if p != 1 {
-            return (p, q);
+            return Some((p, q));
         }
     }
-    panic!("failed to factorize in a fixed amount of attempts")
+    None
 }
 
 fn factorize_with_param(pq: u64, c: u64) -> (u64, u64) {
@@ -79,6 +87,9 @@ fn factorize_with_param(pq: u64, c: u64) -> (u64, u64) {
     let mut ys = 0u128;
 
     while g == 1 {
+        if r > (1 << 19) {
+            return (1, pq as u64);
+        }
         x = y;
         for _ in 0..r {
             y = (modpow(y, 2, pq) + c) % pq;
@@ -100,12 +111,15 @@ fn factorize_with_param(pq: u64, c: u64) -> (u64, u64) {
     }
 
     if g == pq {
-        loop {
+        for _ in 0..r {
             ys = (modpow(ys, 2, pq) + c) % pq;
             g = gcd(abs_sub(x, ys), pq);
             if g > 1 {
                 break;
             }
+        }
+        if g <= 1 {
+            return (1, pq as u64);
         }
     }
 
