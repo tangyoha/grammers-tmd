@@ -1,6 +1,8 @@
 # TMD downstream patches
 
-This fork preserves the [Grammers repository](https://codeberg.org/Lonami/grammers) history and both upstream licenses. The first TMD baseline is `e61cf8585e1e9969ab81eda9fb4725a1500e2d86` (0.12.0, TL layer 233). The application, Python package, secrets, transfer policy and IPC live in the separate `tmd-grammers` repository. The application pins a commit of this fork.
+This public branch starts from the [Grammers](https://codeberg.org/Lonami/grammers) snapshot at `e61cf8585e1e9969ab81eda9fb4725a1500e2d86` (0.12.0, TL layer 233). It retains both licenses and replaces one token-like example in the login documentation with a placeholder. Codeberg hosts the complete upstream history. Each subsequent TMD patch has its own commit. The application, Python package, transfer policy and IPC live in the separate `tmd-grammers` repository, which pins this fork as a submodule.
+
+The original revision IDs and checkpoints below refer to local development history. The `Upstream-source` and `Downstream-source` trailers in the public Git log identify the corresponding original commits. For future updates, prepare the upstream changes in an isolated checkout and apply the reviewed changes on top of the public tip, retaining the documentation placeholder.
 
 ## Reproduce the original port
 
