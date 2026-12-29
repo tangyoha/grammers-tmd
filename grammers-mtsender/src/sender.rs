@@ -28,7 +28,10 @@ use crate::errors::{InvocationError, ReadError};
 use crate::net::{NetStream, ServerAddr};
 
 /// Every how often are pings sent?
-const PING_DELAY: Duration = Duration::from_secs(60);
+///
+/// Whatever a [`PoolWatch::Running`] silence allows beyond this delay is the
+/// time a working connection has to answer a ping.
+pub const PING_DELAY: Duration = Duration::from_secs(5);
 
 /// After how many seconds should the server close the connection when we send a ping?
 ///
@@ -66,6 +69,8 @@ pub(crate) fn generate_random_id() -> i64 {
 pub enum PoolWatch {
     Disabled,
     Running {
+        /// Close a connection that owes a reply and has moved nothing for
+        /// this long. Read again on every step.
         silence: Duration,
         /// Cumulative, non-overlapping waits, including the current one.
         total_pause: Duration,
@@ -100,16 +105,16 @@ pub trait RequestGate: Send + Sync {
 }
 
 pub(crate) struct ReceiveDeadline {
-    at: Instant,
+    since: Instant,
     counted: Duration,
 }
 
 impl ReceiveDeadline {
     fn extend(&mut self, total: Duration, resume: Option<Instant>) {
-        self.at += total.saturating_sub(self.counted);
+        self.since += total.saturating_sub(self.counted);
         self.counted = total;
         if let Some(resume) = resume {
-            self.at = self.at.max(resume);
+            self.since = self.since.max(resume);
         }
     }
 }
@@ -124,6 +129,7 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
     gate: Option<Arc<dyn RequestGate>>,
     pace_files: bool,
     last_input: Option<(usize, usize)>,
+    moved: bool,
 }
 
 struct Request {
@@ -199,6 +205,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             gate: None,
             pace_files: false,
             last_input: None,
+            moved: false,
         })
     }
 
@@ -318,9 +325,9 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         err
     }
 
-    /// Ignore outbound pings when measuring silence. Keep earlier requests
-    /// until a late response can be ruled out by the idle policy. Never let
-    /// a newly queued RPC renew the lifetime of an already stale socket.
+    /// Only input and progress on a frame too large for one write end the
+    /// silence. An outbound ping does not. Never let a newly queued RPC
+    /// renew the lifetime of an already stale socket.
     pub(crate) async fn pool_step(
         &mut self,
         deadline: &mut Option<ReceiveDeadline>,
@@ -336,38 +343,22 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         };
         let result = if let Some(timer) = deadline {
             timer.extend(waits, resume);
-            let now = Instant::now();
-            let due = timer.at <= now;
-            let drain = due
-                && !self.requests.iter().any(|r| {
-                    matches!(r.source, Source::Pool)
-                        && !matches!(r.state, RequestState::NotSerialized)
-                        && !r.result.is_closed()
-                });
-            // A recheck must not move the actual silence deadline. A new
-            // RPC arriving during the grace period re-evaluates it too.
-            let wake = if due && !drain {
-                now + limit.min(Duration::from_secs(4))
-            } else {
-                timer.at
-            };
+            let at = timer.since + limit;
             // Poll ready input first, including a late error or partial
-            // reply. Once overdue, only an already started frame with
-            // live callers may finish. Never serialize a new request
-            // that would keep a silent socket alive for another deadline.
-            let read_only = due && (drain || !self.state.frame_started());
-            match tokio::time::timeout_at(wake, self.step_io(read_only)).await {
+            // reply. Once overdue, never serialize another request.
+            let due = at <= Instant::now();
+            match tokio::time::timeout_at(at, self.step_io(due)).await {
                 Ok(result) => result?,
                 Err(_) => {
-                    if drain
-                        && let PoolWatch::Running {
-                            total_pause,
-                            paused_until,
-                            ..
-                        } = self.pool_watch()
+                    // The owner may have paused or granted more time since.
+                    if let PoolWatch::Running {
+                        silence,
+                        total_pause,
+                        paused_until,
+                    } = self.pool_watch()
                     {
                         timer.extend(total_pause, paused_until);
-                        if timer.at <= Instant::now() {
+                        if timer.since + silence <= Instant::now() {
                             return Err(self.pool_error(io::ErrorKind::TimedOut));
                         }
                     }
@@ -377,7 +368,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         } else {
             self.step().await?
         };
-        if (deadline.is_none() || self.last_input.is_some())
+        if (deadline.is_none() || self.moved)
             && let PoolWatch::Running {
                 total_pause,
                 paused_until,
@@ -387,11 +378,11 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             *deadline = self
                 .requests
                 .iter()
-                .any(|r| matches!(r.state, RequestState::Sent(_)))
+                .any(|r| !matches!(r.state, RequestState::NotSerialized))
                 .then(|| {
                     let now = Instant::now();
                     ReceiveDeadline {
-                        at: now.max(paused_until.unwrap_or(now)) + limit,
+                        since: now.max(paused_until.unwrap_or(now)),
                         counted: total_pause,
                     }
                 });
@@ -411,6 +402,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
 
     async fn step_io(&mut self, read_only: bool) -> Result<Vec<UpdatesLike>, ReadError> {
         self.last_input = None;
+        self.moved = false;
         // Continue reading (including longer wait notifications) and finish
         // any frame partially sent. Do not enqueue new RPCs or resend a
         // bad message until the shared deadline has elapsed.
@@ -469,6 +461,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                     match ready.and_then(|_| writer.try_write(write)) {
                         Ok(0) => Err(ReadError::Io(io::ErrorKind::WriteZero.into())),
                         Ok(n) => {
+                            self.moved = started;
                             self.on_net_write(n);
                             Ok(Vec::new())
                         }
@@ -563,6 +556,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         }
         let buffered = self.state.buffered_input_len();
         self.last_input = Some((available - buffered, buffered));
+        self.moved = true;
         Ok(updates)
     }
 
@@ -906,6 +900,7 @@ pub async fn generate_auth_key<T: Transport>(
         gate: sender.gate,
         pace_files: sender.pace_files,
         last_input: None,
+        moved: false,
     })
 }
 

@@ -34,6 +34,10 @@ use crate::{Sender, ServerAddr, sender::connect_fresh};
 /// How long to wait after warning the user that the updates was dropped.
 const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
 
+/// A route can accept the socket and never answer, for example while a VPN is
+/// switched. Give up then, as every other request waits behind the setup.
+const SETUP_LIMIT: Duration = Duration::from_secs(30);
+
 type InvokeResponse = Vec<u8>;
 type Reply = oneshot::Sender<Result<InvokeResponse, InvocationError>>;
 type DcSender = Sender<Box<dyn transport::Transport + Send>, mtp::Encrypted>;
@@ -452,6 +456,7 @@ impl SenderPoolRunner {
             biased;
             setup = self.connect_sender(&dc_option, &stage) => setup?,
             _ = tx.closed() => return Err(InvocationError::Dropped("connection setup cancelled")),
+            _ = sleep(SETUP_LIMIT) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
         };
 
         // Never cancel a session write halfway through a configuration.
@@ -1036,22 +1041,19 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
-    async fn a_silent_established_socket_retires_only_after_the_last_caller_leaves() {
-        check_silent_socket(Duration::from_millis(64), Duration::from_millis(100)).await;
+    async fn a_silent_socket_fails_a_waiting_caller_and_is_replaced() {
+        check_silent_socket(Duration::from_millis(64), true).await;
     }
 
     #[tokio::test]
-    #[ignore = "real-time loopback, waits for the 64-second receive deadline and next check"]
+    #[ignore = "real-time loopback, waits for a keepalive and 15 seconds of silence"]
     async fn silent_socket_real_time() {
         let start = Instant::now();
-        check_silent_socket(Duration::from_secs(64), Duration::from_secs(65)).await;
-        println!(
-            "silent primary disconnected and replacement accepted after {:?}",
-            start.elapsed()
-        );
+        check_silent_socket(Duration::from_secs(15), false).await;
+        println!("idle primary replaced after {:?}", start.elapsed());
     }
 
-    async fn check_silent_socket(silence: Duration, live: Duration) {
+    async fn check_silent_socket(silence: Duration, caller: bool) {
         struct Check(Duration);
         impl crate::RequestGate for Check {
             fn observe(&self, _: &InvocationError) {}
@@ -1090,18 +1092,22 @@ mod cancellation_tests {
             abort_handle,
         });
         let running = tokio::spawn(pool.runner.run());
-        let client = submit(&pool.handle, dc);
-        let _silent = timeout(LIMIT, accept_setup(&server)).await.unwrap();
-        tokio::time::sleep(live).await;
-        assert!(!rpc_tx.is_closed());
-        drop(client);
+        let waiting = caller.then(|| submit(&pool.handle, dc));
+        let _silent = timeout(LIMIT, server.accept()).await.unwrap().unwrap();
+        // Without a caller only the keepalive can reveal the loss.
         assert!(matches!(
-            timeout(Duration::from_secs(10), pool.updates.recv())
+            timeout(silence + Duration::from_secs(12), pool.updates.recv())
                 .await
-                .expect("idle after caller deadline"),
+                .expect("a silent connection stayed open"),
             Some(UpdatesLike::ConnectionClosed)
         ));
         assert!(rpc_tx.is_closed());
+        if let Some(waiting) = waiting {
+            assert!(matches!(
+                waiting.await.unwrap(),
+                Err(InvocationError::Io(_))
+            ));
+        }
         // The pool must send the next invocation to a fresh socket.
         let next = submit(&pool.handle, dc);
         drop(timeout(LIMIT, accept_setup(&server)).await.unwrap());
@@ -1111,6 +1117,18 @@ mod cancellation_tests {
         ));
         pool.handle.quit();
         timeout(LIMIT, running).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_setup_that_is_never_answered_ends_while_its_caller_still_waits() {
+        let (pool, dc, _silent) = local_pool().await;
+        let running = tokio::spawn(pool.runner.run());
+        let reply = timeout(SETUP_LIMIT * 2, submit(&pool.handle, dc)).await;
+        assert!(
+            matches!(reply.unwrap().unwrap(), Err(InvocationError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        pool.handle.quit();
+        running.await.unwrap();
     }
 
     #[tokio::test]
