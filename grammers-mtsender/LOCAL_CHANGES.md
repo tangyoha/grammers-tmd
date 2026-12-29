@@ -70,6 +70,16 @@ their types. Generic setup failures, including DNS, share `proxy_setup`.
 The runner discards expired queued calls and stops connection setup when the
 last waiting caller leaves. A session write already in progress must finish.
 `PoolWatch` and `pool_step` let a caller opt into retiring a silent connection.
+A changed route, such as a switched VPN, leaves the old socket open without
+any error. The silence runs while a request is partly or completely sent. Any
+received byte restarts it, and so does progress on a frame that needs more
+than one write. An outbound ping does not. Past the limit the connection
+closes, and every waiting caller receives an I/O error. Keepalives leave every
+5 seconds (`PING_DELAY`) instead of 60. The rest of the limit is the time a
+working connection has to answer one, even while an RPC takes longer. The
+limit is read again on each step, so the owner can grant more time to a call
+that must not be repeated. Setting up a connection may take 30 seconds,
+because the pool serves no other request meanwhile.
 An RPC racing a closing channel receives an I/O error. The existing retry
 policy controls any new attempt. Application requests preserve their order
 when completed entries are removed. Only internal keepalives may pass a

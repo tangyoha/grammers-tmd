@@ -46,6 +46,8 @@ pub async fn connect_stream(addr: &ServerAddr) -> std::io::Result<tokio::net::Tc
         net::NetStream::ProxySocks5(stream) => stream.into_inner(),
     })
 }
-pub use sender::{PoolWatch, RequestGate, Sender, connect, connect_with_auth, generate_auth_key};
+pub use sender::{
+    PING_DELAY, PoolWatch, RequestGate, Sender, connect, connect_with_auth, generate_auth_key,
+};
 pub use sender_pool::{SenderPool, SenderPoolFatHandle, SenderPoolHandle, SenderPoolRunner};
 pub use updates_receiver::UpdatesReceiver;
