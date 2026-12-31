@@ -29,7 +29,10 @@ use tracing::{debug, info, warn};
 
 use crate::configuration::{ConnectionParams, RetryContext};
 use crate::errors::{InvocationError, ReadError};
-use crate::{Sender, ServerAddr, sender::connect_fresh};
+use crate::{
+    Sender, ServerAddr,
+    sender::{answered, connect_fresh},
+};
 
 /// How long to wait after warning the user that the updates was dropped.
 const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
@@ -564,7 +567,13 @@ impl SenderPoolRunner {
             sender.set_request_gate(gate.clone());
         }
         stage("get_config");
-        let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
+        let config = sender.invoke(&init_connection);
+        let config = if dc_option.auth_key.is_some() {
+            config.await
+        } else {
+            answered(config).await
+        };
+        let enums::Config::Config(remote_config) = match config {
             Ok(config) => config,
             // A status read from the socket arrives wrapped by the decoder.
             // Only a previously saved key can be replaced here, and only
@@ -578,7 +587,7 @@ impl SenderPoolRunner {
                 admit()?;
                 sender = fresh().await?;
                 stage("get_config");
-                sender.invoke(&init_connection).await?
+                answered(sender.invoke(&init_connection)).await?
             }
             Err(e) => return Err(e),
         };
@@ -754,6 +763,7 @@ impl fmt::Debug for Request {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+    use crate::sender::ANSWER_LIMIT;
     use grammers_session::{SessionData, storages::MemorySession};
     use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
@@ -1121,14 +1131,26 @@ mod cancellation_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_setup_that_is_never_answered_ends_while_its_caller_still_waits() {
-        let (pool, dc, _silent) = local_pool().await;
-        let running = tokio::spawn(pool.runner.run());
-        let reply = timeout(SETUP_LIMIT * 2, submit(&pool.handle, dc)).await;
-        assert!(
-            matches!(reply.unwrap().unwrap(), Err(InvocationError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
-        );
-        pool.handle.quit();
-        running.await.unwrap();
+        // Making a new key gives up sooner than waiting on a saved one.
+        for (saved, limit) in [(true, SETUP_LIMIT), (false, ANSWER_LIMIT)] {
+            let (pool, dc, _silent) = local_pool().await;
+            if !saved {
+                let session = &pool.runner.session;
+                let mut option = session.dc_option(dc).unwrap().unwrap();
+                option.auth_key = None;
+                session.set_dc_option(&option).await.unwrap();
+            }
+            let running = tokio::spawn(pool.runner.run());
+            let started = tokio::time::Instant::now();
+            let reply = timeout(SETUP_LIMIT * 2, submit(&pool.handle, dc)).await;
+            assert!(
+                matches!(reply.unwrap().unwrap(), Err(InvocationError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+            );
+            let waited = started.elapsed();
+            assert!(waited >= limit && waited < limit + LIMIT, "{waited:?}");
+            pool.handle.quit();
+            running.await.unwrap();
+        }
     }
 
     #[tokio::test]
