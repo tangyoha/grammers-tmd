@@ -870,23 +870,36 @@ pub(crate) async fn connect_fresh<T: Transport>(
     Ok(sender)
 }
 
+/// How long one answer may take while a new key is made. A route that goes
+/// silent in between does not recover, and a new connection usually works.
+pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn answered<T>(
+    answer: impl Future<Output = Result<T, InvocationError>>,
+) -> Result<T, InvocationError> {
+    tokio::time::timeout(ANSWER_LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+}
+
 /// Uses the input plain sender to carry the Authorization Key generation process,
 /// and returns an encrypted sender reusing the same connection, transport and buffers.
+/// Fails when the server leaves one of the requests unanswered.
 pub async fn generate_auth_key<T: Transport>(
     mut sender: Sender<T, mtp::Plain>,
 ) -> Result<Sender<T, mtp::Encrypted>, InvocationError> {
     info!("generating new authorization key...");
     let (request, data) = authentication::step1()?;
     debug!("gen auth key: sending step 1");
-    let response = sender.invoke(&request).await?;
+    let response = answered(sender.invoke(&request)).await?;
     debug!("gen auth key: starting step 2");
     let (request, data) = authentication::step2(data, response)?;
     debug!("gen auth key: sending step 2");
-    let response = sender.invoke(&request).await?;
+    let response = answered(sender.invoke(&request)).await?;
     debug!("gen auth key: starting step 3");
     let (request, data) = authentication::step3(data, response)?;
     debug!("gen auth key: sending step 3");
-    let response = sender.invoke(&request).await?;
+    let response = answered(sender.invoke(&request)).await?;
     debug!("gen auth key: completing generation");
     let auth = authentication::create_key(data, response)?;
     info!("authorization key generated successfully");
